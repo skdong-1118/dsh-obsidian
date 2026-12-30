@@ -87,7 +87,7 @@ describe('vaultWorkspaceOnly', () => {
     vi.mocked(setupAccess).mockResolvedValueOnce({ vaultRoot: nextVault, access: new FsAccess(nextVault, []) })
     h.emit('loader/volatile-update', undefined)
     expect(h.global.size).toBe(0)
-    await vi.waitFor(() => expect(inside.tools.size).toBe(15))
+    await vi.waitFor(() => expect(inside.tools.size).toBe(27))
     expect(outside.tools.size).toBe(0)
 
     h.dispose()
@@ -137,5 +137,23 @@ describe('vaultWorkspaceOnly', () => {
     current = config
     h.emit('loader/volatile-update', undefined)
     await vi.waitFor(() => expect(h.global.size).toBe(15))
+  })
+
+  it('disposes the previous access watcher on reload and shutdown', async () => {
+    const disposeA = vi.fn()
+    const disposeB = vi.fn()
+    vi.mocked(setupAccess)
+      .mockResolvedValueOnce({ vaultRoot: path.resolve('/tmp/vault'), access: { dispose: disposeA } as any })
+      .mockResolvedValueOnce({ vaultRoot: path.resolve('/tmp/vault'), access: { dispose: disposeB } as any })
+    const h = host()
+    await apply(h.ctx, { get: () => config })
+    expect(disposeA).not.toHaveBeenCalled()
+
+    h.emit('loader/volatile-update', undefined)
+    await vi.waitFor(() => expect(disposeA).toHaveBeenCalledTimes(1))
+    expect(disposeB).not.toHaveBeenCalled()
+
+    h.dispose()
+    expect(disposeB).toHaveBeenCalledTimes(1)
   })
 })

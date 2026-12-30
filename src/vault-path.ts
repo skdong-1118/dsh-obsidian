@@ -40,10 +40,18 @@ export async function detectVaultRootFromAppConfig(
 
 export class VaultNotConfiguredError extends Error {}
 
-export function resolveVaultRoot(configVaultPath: string | undefined, detected: string | null): string {
+export function resolveVaultRoot(
+  configVaultPath: string | undefined,
+  detected: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   if (configVaultPath) return path.resolve(configVaultPath)
+  const fromEnv = env.DSH_OBSIDIAN_VAULT_PATH?.trim()
+  if (fromEnv) return path.resolve(fromEnv)
   if (detected) return detected
-  throw new VaultNotConfiguredError('Obsidian vault not configured: set `vaultPath` in plugin config, or open a vault in Obsidian')
+  throw new VaultNotConfiguredError(
+    'Obsidian vault not configured: set `vaultPath` in plugin config, set `DSH_OBSIDIAN_VAULT_PATH`, or open a vault in Obsidian',
+  )
 }
 
 export function normalizeVaultPath(p: string): string {

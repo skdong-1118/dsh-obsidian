@@ -50,6 +50,10 @@ async function companionEntry(shim: string): Promise<string | undefined> {
 
 const availabilityCache = new Map<string, boolean>()
 
+export function clearBinaryAvailabilityCache(): void {
+  availabilityCache.clear()
+}
+
 export async function binaryAvailable(cmd: string, signal?: AbortSignal): Promise<boolean> {
   signal?.throwIfAborted()
   const cached = availabilityCache.get(cmd)

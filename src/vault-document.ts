@@ -1,6 +1,8 @@
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { parse as parseYaml } from 'yaml'
+import { foldCase } from './case-fold.js'
+import { normalizeVaultPath } from './vault-path.js'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -65,12 +67,16 @@ function setCanvasFields(item: Record<string, unknown>, fields: readonly string[
   }
 }
 
-export function addCanvasItem(content: string, kind: 'node' | 'edge', input: unknown): { content: string; id: string } {
+export type CanvasMutationOp =
+  | { op: 'add_node'; item: unknown }
+  | { op: 'add_edge'; item: unknown }
+  | { op: 'edit'; id: string; changes: unknown }
+  | { op: 'remove'; id: string }
+
+function applyAddItem(doc: Record<string, unknown>, kind: 'node' | 'edge', input: unknown): string {
   if (!isRecord(input)) throw new Error(`Expected a Canvas ${kind} object`)
   const { id = randomBytes(8).toString('hex'), ...fields } = input
   if (typeof id !== 'string' || !id) throw new Error('Expected a non-empty Canvas ID')
-  const doc: unknown = JSON.parse(content)
-  if (!isRecord(doc)) throw new Error('Expected a Canvas object')
   const item: Record<string, unknown> = { id }
   if (kind === 'node') {
     const { type, ...changes } = fields
@@ -82,22 +88,107 @@ export function addCanvasItem(content: string, kind: 'node' | 'edge', input: unk
     setCanvasFields(item, editableCanvasFields.edge, fields)
     doc.edges = [...entries(doc, 'edges'), item]
   }
-  validateCanvas(doc)
-  return { content: JSON.stringify(doc, null, 2) + '\n', id }
+  return id
 }
 
-export function editCanvasDocument(content: string, id: string, changes: unknown): string {
+function applyEditItem(doc: Record<string, unknown>, id: string, changes: unknown): void {
   if (!isRecord(changes) || !Object.keys(changes).length) throw new Error('Canvas changes must be a non-empty object')
-  const doc: unknown = JSON.parse(content)
-  if (!isRecord(doc)) throw new Error('Expected a Canvas object')
-  validateCanvas(doc)
   const node = entries(doc, 'nodes').find(item => item.id === id)
   const item = node ?? entries(doc, 'edges').find(item => item.id === id)
   if (!item) throw new Error(`No Canvas node or edge with ID ${id}`)
   const fields = node ? [...geometry, 'color', ...editableCanvasFields[String(node.type)]] : editableCanvasFields.edge
   setCanvasFields(item, fields, changes)
+}
+
+function applyRemoveItem(doc: Record<string, unknown>, id: string): void {
+  const nodes = entries(doc, 'nodes')
+  const nodeIdx = nodes.findIndex(item => item.id === id)
+  if (nodeIdx >= 0) {
+    doc.nodes = nodes.filter(item => item.id !== id)
+    // Also remove edges attached to the removed node so the canvas stays valid.
+    if (doc.edges !== undefined) {
+      doc.edges = entries(doc, 'edges').filter(edge => edge.fromNode !== id && edge.toNode !== id)
+    }
+    return
+  }
+  const edges = entries(doc, 'edges')
+  const edgeIdx = edges.findIndex(item => item.id === id)
+  if (edgeIdx >= 0) {
+    doc.edges = edges.filter(item => item.id !== id)
+    return
+  }
+  throw new Error(`No Canvas node or edge with ID ${id}`)
+}
+
+export function addCanvasItem(content: string, kind: 'node' | 'edge', input: unknown): { content: string; id: string } {
+  const doc: unknown = JSON.parse(content)
+  if (!isRecord(doc)) throw new Error('Expected a Canvas object')
+  const id = applyAddItem(doc, kind, input)
+  validateCanvas(doc)
+  return { content: JSON.stringify(doc, null, 2) + '\n', id }
+}
+
+export function editCanvasDocument(content: string, id: string, changes: unknown): string {
+  const doc: unknown = JSON.parse(content)
+  if (!isRecord(doc)) throw new Error('Expected a Canvas object')
+  validateCanvas(doc)
+  applyEditItem(doc, id, changes)
   validateCanvas(doc)
   return JSON.stringify(doc, null, 2) + '\n'
+}
+
+export function mutateCanvasDocument(
+  content: string,
+  operations: readonly CanvasMutationOp[],
+): { content: string; ids: string[] } {
+  if (!operations.length) throw new Error('Expected at least one Canvas operation')
+  const doc: unknown = JSON.parse(content)
+  if (!isRecord(doc)) throw new Error('Expected a Canvas object')
+  validateCanvas(doc)
+  const ids: string[] = []
+  for (const op of operations) {
+    if (op.op === 'add_node') ids.push(applyAddItem(doc, 'node', op.item))
+    else if (op.op === 'add_edge') ids.push(applyAddItem(doc, 'edge', op.item))
+    else if (op.op === 'edit') {
+      applyEditItem(doc, op.id, op.changes)
+      ids.push(op.id)
+    } else if (op.op === 'remove') {
+      applyRemoveItem(doc, op.id)
+      ids.push(op.id)
+    } else {
+      throw new Error(`Unsupported Canvas operation: ${JSON.stringify(op)}`)
+    }
+  }
+  validateCanvas(doc)
+  return { content: JSON.stringify(doc, null, 2) + '\n', ids }
+}
+
+export function rewriteCanvasFileRefs(
+  content: string,
+  fromPath: string,
+  toPath: string,
+  caseInsensitive: boolean,
+): { content: string; changed: boolean } {
+  let doc: unknown
+  try {
+    doc = JSON.parse(content)
+  } catch {
+    return { content, changed: false }
+  }
+  if (!isRecord(doc)) return { content, changed: false }
+  const normFrom = normalizeVaultPath(fromPath)
+  const normTo = normalizeVaultPath(toPath)
+  const key = (v: string) => (caseInsensitive ? foldCase(normalizeVaultPath(v)) : normalizeVaultPath(v))
+  const targetKey = key(normFrom)
+  let changed = false
+  for (const node of entries(doc, 'nodes')) {
+    if (node.type === 'file' && typeof node.file === 'string' && key(node.file) === targetKey) {
+      node.file = normTo
+      changed = true
+    }
+  }
+  if (!changed) return { content, changed: false }
+  return { content: JSON.stringify(doc, null, 2) + '\n', changed: true }
 }
 
 export function validateVaultDocument(file: string, content: string): void {

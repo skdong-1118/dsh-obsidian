@@ -61,13 +61,13 @@ describe('registerTools', () => {
       const base = 'views:\n  - type: table\n    name: Projects\n'
       for (const [ext, content] of [['canvas', canvas], ['base', base]]) {
         const path = `Projects/overview.${ext}`
-        expect(await call('obsidian_write', { path, content })).toEqual({ path, created: true })
+        expect(await call('obsidian_write', { path, content })).toMatchObject({ path, created: true })
         expect(await call('obsidian_list', { dir: 'Projects', ext })).toMatchObject([{ path }])
         const invalid = ext === 'canvas' ? JSON.stringify({ nodes, edges: [{ ...edge, toNode: 'absent' }] }) : 'views: {}'
         await expect(call('obsidian_write', { path, content: invalid })).rejects.toThrow()
         expect(await call('obsidian_read', { path })).toMatchObject({ content })
         const updated = content.replace(ext === 'canvas' ? '会议' : 'Projects', 'Updated')
-        expect(await call('obsidian_write', { path, content: updated })).toEqual({ path, created: false })
+        expect(await call('obsidian_write', { path, content: updated })).toMatchObject({ path, created: false })
         expect(await call('obsidian_read', { path })).toMatchObject({ content: updated })
       }
       expect(await call('obsidian_list', {})).toEqual([])

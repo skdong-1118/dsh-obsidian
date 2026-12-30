@@ -86,6 +86,7 @@ export class CliAccess extends FsAccess {
     if (typeof value === 'number') args.push('type=number')
     if (typeof value === 'boolean') args.push('type=checkbox')
     await this.command([...args, `name=${key}`, `path=${file}`])
+    await this.index.notifyChanged(file)
     return this.verifiedProperty(file, key, value)
   }
 
@@ -98,10 +99,10 @@ export class CliAccess extends FsAccess {
       await this.checkVault(signal)
     } catch {
       signal?.throwIfAborted()
-      return super.move(from, to)
+      return super.move(from, to, signal)
     }
     // The native move command interprets extensionless destinations as directories.
-    if (!path.extname(newPath)) return super.move(from, to)
+    if (!path.extname(newPath)) return super.move(from, to, signal)
     const references = await this.command(['backlinks', `path=${oldPath}`, 'format=json'], signal)
     const rows: { file: string }[] = references === 'No backlinks found.' ? [] : JSON.parse(references)
     const originals = new Map<string, Buffer>()
@@ -120,10 +121,12 @@ export class CliAccess extends FsAccess {
       const current = await readFile(file === oldPath ? destination : guardPath(this.vaultRoot, file))
       if (!current.equals(original)) { linksUpdated = true; break }
     }
+    this.index.notifyDeleted(oldPath)
+    await this.index.notifyChanged(newPath)
     return { from: oldPath, to: newPath, linksUpdated }
   }
 
-  async queryBase(target: string | BaseQueryTarget, view?: string, signal?: AbortSignal): Promise<JsonValue[] | string> {
+  override async queryBase(target: string | BaseQueryTarget, view?: string, signal?: AbortSignal): Promise<JsonValue[] | string> {
     const { path: basePath, file, format = 'json' } = typeof target === 'string' ? { path: target } : target
     const [, ...selection] = workflowArgs(this.vaultRoot, 'file', { path: basePath, file })
     if (basePath && path.extname(basePath).toLowerCase() !== '.base') throw new Error('Expected a .base file')

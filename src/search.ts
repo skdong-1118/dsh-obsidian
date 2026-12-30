@@ -3,9 +3,17 @@ import { readFile, readdir } from 'node:fs/promises'
 import { run, binaryAvailable } from './spawn.js'
 import { guardPath, normalizeVaultPath } from './vault-path.js'
 import { includesFolded } from './case-fold.js'
+import { isIgnoredVaultEntry } from './storage/policy.js'
+import { hasFileExtension } from './storage/path-guard.js'
 import type { SearchHit } from './access.js'
 
-export interface SearchOptions { dir?: string; context?: number; limit?: number }
+export interface SearchOptions {
+  dir?: string
+  context?: number
+  limit?: number
+  caseInsensitive?: boolean
+  ignoreSambaNoise?: boolean
+}
 interface RawMatch { file: string; line: number }
 
 interface RgMatchEvent {
@@ -18,15 +26,17 @@ interface RgMatchEvent {
 
 export async function searchVault(
   vaultRoot: string,
-  excludeDirs: string[],
+  excludeDirs: readonly string[],
   query: string,
   opts: SearchOptions = {},
   signal?: AbortSignal,
 ): Promise<SearchHit[]> {
   const context = opts.context ?? 1
   const limit = opts.limit ?? 50
+  const caseInsensitive = opts.caseInsensitive ?? (process.platform === 'win32')
+  const ignoreSambaNoise = opts.ignoreSambaNoise ?? false
   const base = opts.dir ? guardPath(vaultRoot, opts.dir) : vaultRoot
-  const matches = await rawMatches(base, excludeDirs, query, signal)
+  const matches = await rawMatches(base, excludeDirs, query, caseInsensitive, ignoreSambaNoise, signal)
   signal?.throwIfAborted()
   matches.sort((a, b) => (a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1))
   const hits: SearchHit[] = []
@@ -51,7 +61,15 @@ export async function searchVault(
   return hits
 }
 
-export async function walkVaultFiles(dir: string, excludeDirs: string[], ext: string, signal?: AbortSignal): Promise<string[]> {
+export async function walkVaultFiles(
+  dir: string,
+  excludeDirs: readonly string[],
+  ext: string,
+  signal?: AbortSignal,
+  opts: { caseInsensitive?: boolean; ignoreSambaNoise?: boolean } = {},
+): Promise<string[]> {
+  const caseInsensitive = opts.caseInsensitive ?? (process.platform === 'win32')
+  const ignoreSambaNoise = opts.ignoreSambaNoise ?? false
   const files: string[] = []
   await visit(dir)
   return files
@@ -67,33 +85,46 @@ export async function walkVaultFiles(dir: string, excludeDirs: string[], ext: st
     }
     signal?.throwIfAborted()
     for (const entry of entries) {
-      if (entry.name.startsWith('.') || excludeDirs.includes(entry.name)) continue
+      if (isIgnoredVaultEntry(entry.name, { excludeDirs, ignoreSambaNoise })) continue
       const full = path.join(directory, entry.name)
       if (entry.isDirectory()) await visit(full)
-      else if (hasExtension(entry.name, ext)) files.push(full)
+      else if (hasFileExtension(entry.name, ext, caseInsensitive)) files.push(full)
     }
   }
 }
 
-async function rawMatches(base: string, excludeDirs: string[], query: string, signal?: AbortSignal): Promise<RawMatch[]> {
+async function rawMatches(
+  base: string,
+  excludeDirs: readonly string[],
+  query: string,
+  caseInsensitive: boolean,
+  ignoreSambaNoise: boolean,
+  signal?: AbortSignal,
+): Promise<RawMatch[]> {
   try {
     if (await binaryAvailable('rg', signal)) {
-      return await rgMatches(base, excludeDirs, query, signal)
+      return await rgMatches(base, excludeDirs, query, caseInsensitive, signal)
     }
   } catch {
     signal?.throwIfAborted()
     // Fall through to the JS scan if the optional command failed.
   }
-  return jsMatches(base, excludeDirs, query, signal)
+  return jsMatches(base, excludeDirs, query, caseInsensitive, ignoreSambaNoise, signal)
 }
 
-export function rgArgs(query: string, excludeDirs: string[]): string[] {
+export function rgArgs(query: string, excludeDirs: readonly string[]): string[] {
   const args = ['--json', '-n', '-i', '-F', '--no-heading', '--with-filename', '--no-ignore', '-e', query]
   for (const d of excludeDirs) args.push('-g', `!**/${d}/**`)
   return args
 }
 
-async function rgMatches(base: string, excludeDirs: string[], query: string, signal?: AbortSignal): Promise<RawMatch[]> {
+async function rgMatches(
+  base: string,
+  excludeDirs: readonly string[],
+  query: string,
+  caseInsensitive: boolean,
+  signal?: AbortSignal,
+): Promise<RawMatch[]> {
   const args = rgArgs(query, excludeDirs)
   args.push(base)
   const { stdout } = await run('rg', args, { signal })
@@ -112,22 +143,24 @@ async function rgMatches(base: string, excludeDirs: string[], query: string, sig
     const lineNo = event.data?.line_number
     if (file && typeof lineNo === 'number' && Number.isInteger(lineNo)) out.push({ file, line: lineNo })
   }
-  return out.filter((m) => hasExtension(m.file, 'md'))
+  return out.filter((m) => hasFileExtension(m.file, 'md', caseInsensitive))
 }
 
-async function jsMatches(base: string, excludeDirs: string[], query: string, signal?: AbortSignal): Promise<RawMatch[]> {
+async function jsMatches(
+  base: string,
+  excludeDirs: readonly string[],
+  query: string,
+  caseInsensitive: boolean,
+  ignoreSambaNoise: boolean,
+  signal?: AbortSignal,
+): Promise<RawMatch[]> {
   const needle = query
   const out: RawMatch[] = []
-  for (const file of await walkVaultFiles(base, excludeDirs, 'md', signal)) {
+  for (const file of await walkVaultFiles(base, excludeDirs, 'md', signal, { caseInsensitive, ignoreSambaNoise })) {
     const lines = (await readFile(file, { encoding: 'utf8', signal })).split(/\r?\n/)
     lines.forEach((text, i) => {
       if (includesFolded(text, needle)) out.push({ file, line: i + 1 })
     })
   }
   return out
-}
-
-function hasExtension(filePath: string, ext: string): boolean {
-  const normalized = normalizeVaultPath(filePath)
-  return process.platform === 'win32' ? normalized.toLowerCase().endsWith('.' + ext.toLowerCase()) : normalized.endsWith('.' + ext)
 }

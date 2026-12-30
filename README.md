@@ -33,29 +33,37 @@ dsh plugin --profile web add dsh-obsidian
 
 ## 配置
 
-也可以在当前 profile 的 `cordis.patch.yml` 中设置这些值。
+也可以在当前 profile 的 `cordis.patch.yml` 中设置这些值，或在运行环境设置 `DSH_OBSIDIAN_VAULT_PATH` 指定库路径。
 
 | 配置项 | 默认值 | 作用 |
 | --- | --- | --- |
-| `vaultPath` | 自动探测 | 指定笔记库的绝对路径。工具操作库内文件时使用相对路径，如 `项目/设计稿.md`。 |
-| `useCli` | `false` | 检测到桌面 CLI 后，注册活动笔记、Bases 查询、日记等工具。 |
+| `vaultPath` | 自动探测 | 指定笔记库在 DSH 宿主机上的绝对路径。留空时依次尝试环境变量 `DSH_OBSIDIAN_VAULT_PATH` 与 `obsidian.json`。 |
+| `windowsCompatible` | `true` | Windows / Samba 跨端兼容模式：在 Linux 宿主机上同样拦截 Windows 非法文件名与大小写冲突、保留 CRLF 行尾与 POSIX 权限位，并忽略 `Thumbs.db`/`desktop.ini`/`~$*` 等杂项文件。 |
+| `watchVault` | `true` | 启用本地文件系统实时增量索引（Linux `inotify`），自动感知外部（如 Windows Obsidian 经 Samba）对笔记的修改。 |
+| `writeMode` | `"atomic"` | 写入模式：默认 `"atomic"`（临时文件原子替换并继承原权限）；若 Samba 锁策略严格可设为 `"in-place"` 原地覆写。 |
+| `clientVaultName` | `""` | 客户端桌面 Obsidian 显示的库名（如 Windows 端库名）。填写后，工具输出会附带可点击的 `obsidian://` 跳转链接。 |
+| `useCli` | `false` | 当桌面端 Obsidian 与 DSH 运行在同一主机且检测到桌面 CLI 时，额外注册 108 个桌面 CLI 工具。 |
 | `vaultWorkspaceOnly` | `false` | 开启后，仅向工作目录在目标库内的 agent 提供工具。 |
-| `excludeDirs` | `[".obsidian", ".git", ".trash"]` | 本地搜索和文件列表跳过的目录。 |
+| `excludeDirs` | `[".obsidian", ".git", ".trash"]` | 本地搜索、索引和文件列表跳过的目录。 |
 
 Windows 的 `vaultPath` 支持本地路径和 UNC 路径。库内文件可用正斜杠或反斜杠指定，文件系统工具返回的路径统一使用 `/`。
 
 ## 工具参考
 
-### 本地笔记库
+### 本地笔记库（Linux Headless 原生引擎，无需桌面端）
+
+默认启用 **27 个本地原生工具**，由单遍 `@lezer/markdown` 解析器、增量内存索引和 Samba 安全存储层驱动，支持 ETag 乐观并发保护（避免覆盖 Windows Obsidian 经 Samba 进行的外部编辑）：
 
 | 操作 | 工具 | 行为 |
 | --- | --- | --- |
-| 查找和读取 | `obsidian_list`、`obsidian_search`、`obsidian_read` | 默认列 Markdown，也可按扩展名列文件。搜索返回匹配行、行号和上下文。 |
-| 写入正文 | `obsidian_write`、`obsidian_append` | 写入会创建或覆盖整个文件，追加只在末尾添加正文。写入 Canvas JSON 和 Bases YAML 时会检查结构。 |
-| 读写属性 | `obsidian_frontmatter`、`obsidian_set_property`、`obsidian_delete_property` | 读取 YAML 属性，设置或删除单个键后回读核对。 |
-| 链接和标签 | `obsidian_backlinks`、`obsidian_tags` | 查找引用目标的双链及来源片段，或按标签统计笔记篇数。 |
-| 移动和删除 | `obsidian_move`、`obsidian_delete` | 本地重命名会更新能唯一解析的双链，跳过代码示例。删除会返回文件在库内 `.trash/` 的实际位置。 |
-| 编辑 Canvas | `obsidian_canvas_add_node`、`obsidian_canvas_add_edge`、`obsidian_canvas_edit` | 添加节点、按节点 ID 连线或修改已有元素。新增时可以自定 ID，也可使用返回的 ID。 |
+| 查找和读取 | `obsidian_list`、`obsidian_search`、`obsidian_read` | 默认列 Markdown，也可按扩展名列文件；`obsidian_read` 支持 `full`、`outline`、`frontmatter`、`section`（按标题路径）和 `range`（行范围）模式，并返回 `etag` 与字数统计。 |
+| 写入与精准编辑 | `obsidian_write`、`obsidian_append`、`obsidian_patch`、`obsidian_edit_section` | `obsidian_write` 支持 `expectedEtag` 防并发覆盖；`obsidian_patch` 支持局部精确替换；`obsidian_edit_section` 支持按标题追加/前插/替换或 Frontmatter 后前插。 |
+| 读写属性 | `obsidian_frontmatter`、`obsidian_set_property`、`obsidian_delete_property`、`obsidian_properties_batch` | 读取、单项或批量原子增删改 YAML 属性，保留注释与原有 LF/CRLF 换行符，并在写后回读核对。 |
+| 图谱、链接与元数据 | `obsidian_backlinks`、`obsidian_graph`、`obsidian_tags`、`obsidian_vault_metadata` | 由内存索引毫秒级查询反链、出链、未解析链接、孤立笔记、死胡同笔记、标签统计、全库属性与别名。 |
+| 日记、任务与模板 | `obsidian_daily_note`、`obsidian_tasks_query`、`obsidian_task_update`、`obsidian_vault_templates` | 直接读取库内 `.obsidian/daily-notes.json` 与 `.obsidian/templates.json`，无需桌面端即可操作日记、展开模板、查询和带文本校验地更新任务状态。 |
+| Bases 查询 | `obsidian_base_query` | 内置纯 JS Bases 视图查询引擎（支持 `filters`、`formulas`、`sort`、`order` 与 `json`/`csv`/`tsv`/`md`/`paths` 输出）；开启 `useCli` 时自动切换桌面原生引擎。 |
+| 移动与回收站 | `obsidian_move`、`obsidian_delete`、`obsidian_trash` | 移动/重命名时自动更新双链、`![[]]` 嵌入、Markdown 链接及 `.canvas` 文件节点引用，并遵循 `.obsidian/app.json` 链接格式；删除移入 `.trash/`，可用 `obsidian_trash` 查看与一键还原。 |
+| 编辑 Canvas | `obsidian_canvas_add_node`、`obsidian_canvas_add_edge`、`obsidian_canvas_edit`、`obsidian_canvas_mutate` | 单项或原子批量增删改节点和连线（删除节点自动清理关联连线），保持完整 JSON Canvas 结构校验。 |
 
 ### Obsidian 桌面 CLI
 

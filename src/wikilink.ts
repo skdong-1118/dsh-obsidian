@@ -54,21 +54,21 @@ export function stripMd(p: string): string {
   return normalizeNotePath(p).replace(/\.md$/i, '')
 }
 
-export function sameNotePath(a: string, b: string): boolean {
-  return notePathKey(normalizeNotePath(a)) === notePathKey(normalizeNotePath(b))
+function notePathKey(p: string, caseInsensitive = process.platform === 'win32'): string {
+  return caseInsensitive ? foldCase(p) : p
 }
 
-function notePathKey(p: string): string {
-  return process.platform === 'win32' ? foldCase(p) : p
+export function sameNotePath(a: string, b: string, caseInsensitive = process.platform === 'win32'): boolean {
+  return notePathKey(normalizeNotePath(a), caseInsensitive) === notePathKey(normalizeNotePath(b), caseInsensitive)
 }
 
 export type LinkResolver = (target: string) => string | null
 
-export function createLinkResolver(notePaths: string[]): LinkResolver {
+export function createLinkResolver(notePaths: readonly string[], caseInsensitive = process.platform === 'win32'): LinkResolver {
   const pathsBySuffix = new Map<string, string | null>()
   for (const notePath of notePaths) {
     const candidate = stripMd(notePath)
-    const key = notePathKey(candidate)
+    const key = notePathKey(candidate, caseInsensitive)
     // Full paths and shorter suffixes share the same ambiguity rules.
     for (let start = 0; ; ) {
       const suffix = key.slice(start)
@@ -78,5 +78,5 @@ export function createLinkResolver(notePaths: string[]): LinkResolver {
       start = slash + 1
     }
   }
-  return (target) => pathsBySuffix.get(notePathKey(stripMd(target))) ?? null
+  return (target) => pathsBySuffix.get(notePathKey(stripMd(target), caseInsensitive)) ?? null
 }
