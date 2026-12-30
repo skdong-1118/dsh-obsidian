@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parseMarkdownNote } from '../src/parser/markdown.js'
 import { FsAccess } from '../src/fs-access.js'
 
@@ -143,9 +143,10 @@ describe('VaultIndex graph, metadata, and full reference move', () => {
     // Simulate an external Windows Samba write
     await mkdir(path.join(tmp, 'sub'), { recursive: true })
     await writeFile(path.join(tmp, 'sub', 'b.md'), 'Links to [[a]] #fresh\n')
-    await new Promise((r) => setTimeout(r, 150))
 
-    expect((await access.backlinks('a.md')).map((b) => b.path)).toEqual(['sub/b.md'])
+    await vi.waitFor(async () => {
+      expect((await access.backlinks('a.md')).map((b) => b.path)).toEqual(['sub/b.md'])
+    }, { timeout: 2000 })
     expect(await access.listTags()).toEqual([{ tag: '#fresh', count: 1 }])
   })
 })

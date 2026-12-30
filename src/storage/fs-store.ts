@@ -25,6 +25,62 @@ export interface StoredFile {
   lineEnding: '\n' | '\r\n'
   mtimeMs: number
   size: number
+  binary?: boolean
+  mimeType?: string
+}
+
+const BINARY_EXTENSIONS: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+  '.tar': 'application/x-tar',
+  '.7z': 'application/x-7z-compressed',
+  '.rar': 'application/vnd.rar',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.exe': 'application/octet-stream',
+  '.dll': 'application/octet-stream',
+  '.so': 'application/octet-stream',
+  '.dylib': 'application/octet-stream',
+  '.sqlite': 'application/x-sqlite3',
+  '.db': 'application/x-sqlite3',
+  '.wasm': 'application/wasm',
+}
+
+export function detectBinaryFile(filePath: string, buf: Buffer): { binary: boolean; mimeType?: string } {
+  const ext = path.extname(filePath).toLowerCase()
+  const knownMime = BINARY_EXTENSIONS[ext]
+  if (knownMime) return { binary: true, mimeType: knownMime }
+  const sampleLen = Math.min(buf.length, 8192)
+  for (let i = 0; i < sampleLen; i++) {
+    if (buf[i] === 0) return { binary: true, mimeType: 'application/octet-stream' }
+  }
+  return { binary: false }
 }
 
 export interface WriteOptions {
@@ -40,8 +96,8 @@ export interface TrashEntry {
   mtimeMs: number
 }
 
-export function computeEtag(content: string): string {
-  return 'v1:' + createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16)
+export function computeEtag(content: string | Buffer): string {
+  return 'v1:' + createHash('sha256').update(content).digest('hex').slice(0, 16)
 }
 
 export function detectLineEnding(content: string): '\n' | '\r\n' {
@@ -106,10 +162,25 @@ export class VaultStore {
 
   async readText(rel: string, signal?: AbortSignal): Promise<StoredFile> {
     const { abs, canonical } = await this.resolveReadPath(rel)
-    const [content, info] = await Promise.all([
-      readFile(abs, { encoding: 'utf8', signal }),
+    const [buf, info] = await Promise.all([
+      readFile(abs, { signal }),
       stat(abs),
     ])
+    const bin = detectBinaryFile(canonical, buf)
+    if (bin.binary) {
+      return {
+        path: canonical,
+        abs,
+        content: `[Binary file: ${canonical} (${info.size} bytes, ${bin.mimeType}). Raw bytes omitted to protect context.]`,
+        etag: computeEtag(buf),
+        lineEnding: '\n',
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        binary: true,
+        mimeType: bin.mimeType,
+      }
+    }
+    const content = buf.toString('utf8')
     return {
       path: canonical,
       abs,

@@ -10,26 +10,39 @@ interface BaseSortSpec {
   direction: 'ASC' | 'DESC'
 }
 
+interface BaseGroupBySpec {
+  property: string
+  direction?: 'ASC' | 'DESC'
+}
+
 interface BaseViewSpec {
   type: string
   name: string
   filters?: unknown
   order?: string[]
   sort?: BaseSortSpec[]
+  groupBy?: BaseGroupBySpec | string
   limit?: number
+}
+
+interface BasePropertyMeta {
+  displayName?: string
 }
 
 interface BaseDocSpec {
   filters?: unknown
   formulas?: Record<string, string>
+  properties?: Record<string, BasePropertyMeta>
   views?: BaseViewSpec[]
 }
 
 interface EvalContext {
   file: IndexedFile
+  thisFile?: IndexedFile
   index: VaultIndex
   formulas: Record<string, string>
   formulaCache: Map<string, unknown>
+  now: Date
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -64,7 +77,6 @@ function splitTopLevel(expr: string, delimiter: string): string[] {
 function findTopLevelOperator(expr: string, operators: readonly string[]): { op: string; index: number } | null {
   let depth = 0
   let quote: string | null = null
-  // Scan right-to-left for left-associative binary operators
   for (let i = expr.length - 1; i >= 0; i--) {
     const ch = expr[i]
     if (quote) {
@@ -78,11 +90,13 @@ function findTopLevelOperator(expr: string, operators: readonly string[]): { op:
       for (const op of operators) {
         const start = i - op.length + 1
         if (start > 0 && expr.slice(start, i + 1) === op) {
-          // Avoid matching '=' inside '==' / '!=' / '>=' / '<='
           if ((op === '>' || op === '<') && expr[i + 1] === '=') continue
           if (op === '+' || op === '-') {
             const prev = expr.slice(0, start).trimEnd()
-            if (!prev || /[+\-*/(&|!=<>?,]$/.test(prev)) continue
+            if (!prev || /[+\-*/(&|!=<>?,[]$/.test(prev)) continue
+          }
+          if (op === ' in ') {
+            return { op, index: start }
           }
           return { op, index: start }
         }
@@ -114,6 +128,65 @@ function unwrapParens(expr: string): string {
   return unwrapParens(s.slice(1, -1))
 }
 
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/
+const DURATION_RE = /^([+-]?\d+(?:\.\d+)?)\s*(y|M|w|d|h|m|s|years?|months?|weeks?|days?|hours?|minutes?|seconds?)$/
+
+function parseDateValue(value: unknown): Date | null {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  const match = ISO_DATE_RE.exec(trimmed)
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2]) - 1
+  const day = Number(match[3])
+  const hour = match[4] ? Number(match[4]) : 0
+  const min = match[5] ? Number(match[5]) : 0
+  const sec = match[6] ? Number(match[6]) : 0
+  return new Date(year, month, day, hour, min, sec)
+}
+
+function formatLocalIsoDate(date: Date, includeTime = false): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const d = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  if (!includeTime) return d
+  return `${d}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function applyDateDuration(dateVal: unknown, durationStr: string, sign: 1 | -1): string | null {
+  const base = parseDateValue(dateVal)
+  if (!base) return null
+  const m = DURATION_RE.exec(durationStr.trim())
+  if (!m) return null
+  const amount = Number(m[1]) * sign
+  const unit = m[2]
+  const next = new Date(base.getTime())
+  const hasTime = typeof dateVal === 'string' && /[T ]\d{2}:\d{2}/.test(dateVal)
+  if (unit === 'y' || unit.startsWith('year')) next.setFullYear(next.getFullYear() + Math.trunc(amount))
+  else if (unit === 'M' || unit.startsWith('month')) next.setMonth(next.getMonth() + Math.trunc(amount))
+  else if (unit === 'w' || unit.startsWith('week')) next.setTime(next.getTime() + amount * 7 * 86_400_000)
+  else if (unit === 'd' || unit.startsWith('day')) next.setTime(next.getTime() + amount * 86_400_000)
+  else if (unit === 'h' || unit.startsWith('hour')) { next.setTime(next.getTime() + amount * 3_600_000); return formatLocalIsoDate(next, true) }
+  else if (unit === 'm' || unit.startsWith('minute')) { next.setTime(next.getTime() + amount * 60_000); return formatLocalIsoDate(next, true) }
+  else if (unit === 's' || unit.startsWith('second')) { next.setTime(next.getTime() + amount * 1000); return formatLocalIsoDate(next, true) }
+  return formatLocalIsoDate(next, hasTime)
+}
+
+function resolveFileProperty(file: IndexedFile, prop: string, index: VaultIndex): unknown {
+  if (prop === 'name' || prop === 'basename') return noteTitleFromPath(file.path)
+  if (prop === 'path') return file.path
+  if (prop === 'ext') return file.ext
+  if (prop === 'folder') {
+    const dir = path.posix.dirname(file.path)
+    return dir === '.' ? '' : dir
+  }
+  if (prop === 'size') return file.size
+  if (prop === 'mtime') return new Date(file.mtimeMs).toISOString()
+  if (prop === 'tags') return file.snapshot?.tags ?? []
+  if (prop === 'links') return index.getOutgoingLinks(file.path).map((l) => l.resolved ?? l.target)
+  return null
+}
+
 function resolveIdentifier(name: string, ctx: EvalContext): unknown {
   const fm = ctx.file.snapshot?.frontmatter
   const props = isRecord(fm) ? fm : {}
@@ -121,26 +194,23 @@ function resolveIdentifier(name: string, ctx: EvalContext): unknown {
   if (name === 'true') return true
   if (name === 'false') return false
   if (name === 'null') return null
-  if (name === 'file.name') return noteTitleFromPath(ctx.file.path)
-  if (name === 'file.basename') return noteTitleFromPath(ctx.file.path)
-  if (name === 'file.path') return ctx.file.path
-  if (name === 'file.ext') return ctx.file.ext
-  if (name === 'file.folder') {
-    const dir = path.posix.dirname(ctx.file.path)
-    return dir === '.' ? '' : dir
+  if (name.startsWith('file.')) {
+    return resolveFileProperty(ctx.file, name.slice(5), ctx.index)
   }
-  if (name === 'file.size') return ctx.file.size
-  if (name === 'file.mtime') return new Date(ctx.file.mtimeMs).toISOString()
-  if (name === 'file.tags') return ctx.file.snapshot?.tags ?? []
-  if (name === 'file.links') {
-    return ctx.index.getOutgoingLinks(ctx.file.path).map((l) => l.resolved ?? l.target)
+  if (name.startsWith('this.file.')) {
+    return ctx.thisFile ? resolveFileProperty(ctx.thisFile, name.slice(10), ctx.index) : null
+  }
+  if (name.startsWith('this.')) {
+    const key = name.slice(5)
+    const thisFm = ctx.thisFile?.snapshot?.frontmatter
+    return isRecord(thisFm) && Object.hasOwn(thisFm, key) ? thisFm[key] : null
   }
   if (name.startsWith('formula.')) {
     const formulaName = name.slice(8)
     if (ctx.formulaCache.has(formulaName)) return ctx.formulaCache.get(formulaName)
     const formulaExpr = ctx.formulas[formulaName]
     if (typeof formulaExpr !== 'string') return null
-    ctx.formulaCache.set(formulaName, null) // cycle guard
+    ctx.formulaCache.set(formulaName, null)
     const evaluated = evalExpr(formulaExpr, ctx)
     ctx.formulaCache.set(formulaName, evaluated)
     return evaluated
@@ -233,6 +303,9 @@ function compareValues(a: unknown, b: unknown): number {
   if (b === null || b === undefined) return 1
   if (typeof a === 'number' && typeof b === 'number') return a - b
   if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b)
+  const da = parseDateValue(a)
+  const db = parseDateValue(b)
+  if (da && db) return da.getTime() - db.getTime()
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' })
 }
 
@@ -240,7 +313,6 @@ export function evalExpr(raw: string, ctx: EvalContext): unknown {
   const expr = unwrapParens(raw)
   if (!expr) return null
 
-  // Logical OR / AND
   const orMatch = findTopLevelOperator(expr, ['||'])
   if (orMatch) {
     return Boolean(evalExpr(expr.slice(0, orMatch.index), ctx)) || Boolean(evalExpr(expr.slice(orMatch.index + 2), ctx))
@@ -250,11 +322,15 @@ export function evalExpr(raw: string, ctx: EvalContext): unknown {
     return Boolean(evalExpr(expr.slice(0, andMatch.index), ctx)) && Boolean(evalExpr(expr.slice(andMatch.index + 2), ctx))
   }
 
-  // Comparisons
-  const cmpMatch = findTopLevelOperator(expr, ['==', '!=', '>=', '<=', '>', '<'])
+  const cmpMatch = findTopLevelOperator(expr, ['==', '!=', '>=', '<=', '>', '<', ' in '])
   if (cmpMatch) {
     const left = evalExpr(expr.slice(0, cmpMatch.index), ctx)
     const right = evalExpr(expr.slice(cmpMatch.index + cmpMatch.op.length), ctx)
+    if (cmpMatch.op === ' in ') {
+      if (Array.isArray(right)) return right.some((item) => compareValues(left, item) === 0)
+      if (typeof right === 'string') return right.toLowerCase().includes(String(left ?? '').toLowerCase())
+      return false
+    }
     switch (cmpMatch.op) {
       case '==': return compareValues(left, right) === 0
       case '!=': return compareValues(left, right) !== 0
@@ -265,19 +341,25 @@ export function evalExpr(raw: string, ctx: EvalContext): unknown {
     }
   }
 
-  // Arithmetic + / -
   const addMatch = findTopLevelOperator(expr, ['+', '-'])
   if (addMatch) {
     const left = evalExpr(expr.slice(0, addMatch.index), ctx)
     const right = evalExpr(expr.slice(addMatch.index + 1), ctx)
+    if (typeof right === 'string' && DURATION_RE.test(right.trim())) {
+      const shifted = applyDateDuration(left, right, addMatch.op === '+' ? 1 : -1)
+      if (shifted !== null) return shifted
+    }
     if (addMatch.op === '+') {
       if (typeof left === 'number' && typeof right === 'number') return left + right
       return `${left ?? ''}${right ?? ''}`
     }
+    // Date subtraction returns difference in days
+    const dl = parseDateValue(left)
+    const dr = parseDateValue(right)
+    if (dl && dr) return Math.round((dl.getTime() - dr.getTime()) / 86_400_000)
     return Number(left ?? 0) - Number(right ?? 0)
   }
 
-  // Arithmetic * / /
   const mulMatch = findTopLevelOperator(expr, ['*', '/'])
   if (mulMatch) {
     const left = Number(evalExpr(expr.slice(0, mulMatch.index), ctx) ?? 0)
@@ -285,26 +367,36 @@ export function evalExpr(raw: string, ctx: EvalContext): unknown {
     return mulMatch.op === '*' ? left * right : (right === 0 ? null : left / right)
   }
 
-  // Unary NOT
   if (expr.startsWith('!')) {
     return !evalExpr(expr.slice(1), ctx)
   }
 
-  // String literal
+  // Array literal: ["todo", "doing"]
+  if (expr.startsWith('[') && expr.endsWith(']')) {
+    const inner = expr.slice(1, -1).trim()
+    if (!inner) return []
+    return splitTopLevel(inner, ',').map((item) => evalExpr(item, ctx))
+  }
+
   if ((expr.startsWith('"') && expr.endsWith('"')) || (expr.startsWith("'") && expr.endsWith("'"))) {
     return expr.slice(1, -1).replace(/\\(["'\\])/g, '$1')
   }
 
-  // Number literal
   if (/^-?\d+(?:\.\d+)?$/.test(expr)) {
     return Number(expr)
   }
 
-  // Function call: if(cond, a, b), min(...), max(...), round(n, digits)
+  // Built-in functions: today(), now(), date(...), if(...), round(...), min(...), max(...), number(...), string(...)
   const fnMatch = /^([a-zA-Z_][a-zA-Z0-9_]*)\(([\s\S]*)\)$/.exec(expr)
   if (fnMatch) {
     const [, fnName, argsRaw] = fnMatch
     const args = argsRaw.trim() === '' ? [] : splitTopLevel(argsRaw, ',')
+    if (fnName === 'today') return formatLocalIsoDate(ctx.now, false)
+    if (fnName === 'now') return formatLocalIsoDate(ctx.now, true)
+    if (fnName === 'date' && args.length >= 1) {
+      const parsed = parseDateValue(evalExpr(args[0], ctx))
+      return parsed ? formatLocalIsoDate(parsed, false) : null
+    }
     if (fnName === 'if' && args.length >= 2) {
       return evalExpr(args[0], ctx) ? evalExpr(args[1], ctx) : (args[2] ? evalExpr(args[2], ctx) : null)
     }
@@ -314,13 +406,14 @@ export function evalExpr(raw: string, ctx: EvalContext): unknown {
       const factor = 10 ** digits
       return Math.round(val * factor) / factor
     }
+    if (fnName === 'min' && args.length > 0) return Math.min(...args.map((a) => Number(evalExpr(a, ctx) ?? 0)))
+    if (fnName === 'max' && args.length > 0) return Math.max(...args.map((a) => Number(evalExpr(a, ctx) ?? 0)))
     if (fnName === 'number' && args.length >= 1) return Number(evalExpr(args[0], ctx) ?? 0)
     if (fnName === 'string' && args.length >= 1) return String(evalExpr(args[0], ctx) ?? '')
   }
 
   // Method call: receiver.method(args)
   if (expr.endsWith(')')) {
-    // Find the matching '(' for the trailing ')'
     let depth = 0
     let quote: string | null = null
     let openIdx = -1
@@ -388,18 +481,18 @@ function csvCell(value: unknown): string {
 function formatRows(
   rows: Record<string, JsonValue>[],
   columns: string[],
+  headers: string[],
   format: typeof baseFormats[number],
 ): JsonValue[] | string {
   if (format === 'json') return rows
   if (format === 'paths') return rows.map((r) => String(r['file.path'] ?? r.path ?? '')).join('\n')
   if (format === 'csv' || format === 'tsv') {
     const sep = format === 'csv' ? ',' : '\t'
-    const header = columns.map(csvCell).join(sep)
+    const header = headers.map(csvCell).join(sep)
     const body = rows.map((r) => columns.map((c) => csvCell(r[c])).join(sep))
     return [header, ...body].join('\n')
   }
-  // Markdown table
-  const header = `| ${columns.join(' | ')} |`
+  const header = `| ${headers.join(' | ')} |`
   const divider = `| ${columns.map(() => '---').join(' | ')} |`
   const body = rows.map((r) => `| ${columns.map((c) => String(r[c] ?? '').replace(/\|/g, '\\|')).join(' | ')} |`)
   return [header, divider, ...body].join('\n')
@@ -408,7 +501,7 @@ function formatRows(
 export function queryBaseDocument(
   baseYamlContent: string,
   index: VaultIndex,
-  options: { view?: string; format?: typeof baseFormats[number] } = {},
+  options: { view?: string; format?: typeof baseFormats[number]; baseFile?: IndexedFile; now?: Date } = {},
 ): JsonValue[] | string {
   const parsed: unknown = parseYaml(baseYamlContent)
   if (!isRecord(parsed)) throw new Error('Expected a top-level object in .base file')
@@ -422,18 +515,26 @@ export function queryBaseDocument(
   const formulas: Record<string, string> = isRecord(doc.formulas)
     ? Object.fromEntries(Object.entries(doc.formulas).filter((e): e is [string, string] => typeof e[1] === 'string'))
     : {}
+  const propMeta = isRecord(doc.properties) ? doc.properties : {}
+  const now = options.now ?? new Date()
 
   const candidates = index.getMarkdownFiles()
   const matched: Array<{ file: IndexedFile; ctx: EvalContext }> = []
 
   for (const file of candidates) {
-    const ctx: EvalContext = { file, index, formulas, formulaCache: new Map() }
+    const ctx: EvalContext = { file, thisFile: options.baseFile, index, formulas, formulaCache: new Map(), now }
     if (!evalFilterTree(doc.filters, ctx)) continue
     if (view && !evalFilterTree(view.filters, ctx)) continue
     matched.push({ file, ctx })
   }
 
-  const sorts = view?.sort ?? []
+  const groupBy: BaseSortSpec | null = view?.groupBy
+    ? typeof view.groupBy === 'string'
+      ? { property: view.groupBy, direction: 'ASC' }
+      : { property: view.groupBy.property, direction: view.groupBy.direction ?? 'ASC' }
+    : null
+  const sorts: BaseSortSpec[] = [...(groupBy ? [groupBy] : []), ...(view?.sort ?? [])]
+
   matched.sort((a, b) => {
     for (const sort of sorts) {
       const va = resolveIdentifier(sort.property, a.ctx)
@@ -448,6 +549,14 @@ export function queryBaseDocument(
   const columns = Array.isArray(view?.order) && view.order.length > 0
     ? view.order.map(String)
     : ['file.name', 'file.path']
+  if (groupBy && !columns.includes(groupBy.property)) {
+    columns.unshift(groupBy.property)
+  }
+
+  const headers = columns.map((col) => {
+    const meta = propMeta[col]
+    return typeof meta?.displayName === 'string' && meta.displayName.trim() ? meta.displayName.trim() : col
+  })
 
   const rows: Record<string, JsonValue>[] = limited.map(({ file, ctx }) => {
     const row: Record<string, JsonValue> = {}
@@ -458,5 +567,5 @@ export function queryBaseDocument(
     return row
   })
 
-  return formatRows(rows, columns, options.format ?? 'json')
+  return formatRows(rows, columns, headers, options.format ?? 'json')
 }

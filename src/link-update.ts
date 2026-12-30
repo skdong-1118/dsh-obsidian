@@ -38,10 +38,11 @@ export function rewriteNoteLinks(
   const caseInsensitive = options.caseInsensitive ?? (process.platform === 'win32')
   const normalizedFrom = normalizeVaultPath(from)
   const normalizedTo = normalizeVaultPath(to)
-  const fromBase = noteTitleFromPath(normalizedFrom)
-  const toBase = noteTitleFromPath(normalizedTo)
-  const fromPath = stripMd(normalizedFrom)
-  const toPath = stripMd(normalizedTo)
+  const isMdTarget = /\.md$/i.test(normalizedFrom)
+  const fromBase = isMdTarget ? noteTitleFromPath(normalizedFrom) : path.posix.basename(normalizedFrom)
+  const toBase = isMdTarget ? noteTitleFromPath(normalizedTo) : path.posix.basename(normalizedTo)
+  const fromPath = isMdTarget ? stripMd(normalizedFrom) : normalizedFrom
+  const toPath = isMdTarget ? stripMd(normalizedTo) : normalizedTo
 
   const replacements: Array<{ start: number; end: number; text: string }> = []
 
@@ -52,7 +53,7 @@ export function rewriteNoteLinks(
 
     let replacement: string
     const prefersShort = options.newLinkFormat !== 'absolute' &&
-      sameNotePath(stripMd(target), fromBase, caseInsensitive) &&
+      sameNotePath(isMdTarget ? stripMd(target) : normalizeVaultPath(target), fromBase, caseInsensitive) &&
       (!destinationResolver || destinationResolver(toBase) === toPath)
     if (prefersShort) {
       replacement = toBase
@@ -63,7 +64,7 @@ export function rewriteNoteLinks(
     } else {
       replacement = toPath
     }
-    if (/\.md$/i.test(target) && /\.md$/i.test(normalizedTo)) replacement += normalizedTo.slice(-3)
+    if (isMdTarget && /\.md$/i.test(target) && /\.md$/i.test(normalizedTo)) replacement += normalizedTo.slice(-3)
     if (replacement === target) continue
     replacements.push({ start, end, text: replacement })
   }

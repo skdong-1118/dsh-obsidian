@@ -29,6 +29,7 @@ export interface ParsedWikiLink {
   targetFrom: number
   targetTo: number
   line: number
+  snippet: string
 }
 
 export interface ParsedMarkdownLink {
@@ -66,6 +67,9 @@ export interface NoteSnapshot {
   bodyStart: number
   bodyStartLine: number
   lineEnding: '\n' | '\r\n'
+  hasMixedLineEndings: boolean
+  previewLine: string
+  previewLineNo: number
   headings: HeadingNode[]
   wikilinks: ParsedWikiLink[]
   markdownLinks: ParsedMarkdownLink[]
@@ -250,6 +254,9 @@ export function parseMarkdownNote(content: string): NoteSnapshot {
     const target = rawTarget.trim()
     if (!target) continue
     const targetFrom = bracketStart + 2 + rawTarget.indexOf(target)
+    const snippetStart = content.lastIndexOf('\n', targetFrom) + 1
+    const snippetEnd = content.indexOf('\n', targetFrom + target.length)
+    const snippet = content.slice(snippetStart, snippetEnd < 0 ? content.length : snippetEnd).trim()
     wikilinks.push({
       target,
       raw: match[0],
@@ -261,6 +268,7 @@ export function parseMarkdownNote(content: string): NoteSnapshot {
       targetFrom,
       targetTo: targetFrom + target.length,
       line: lineAtOffset(lineStarts, start),
+      snippet,
     })
   }
 
@@ -353,6 +361,12 @@ export function parseMarkdownNote(content: string): NoteSnapshot {
   }
 
   const lines = content.length === 0 ? 0 : lineStarts.length
+  const hasCrlf = content.includes('\r\n')
+  const hasBareLf = hasCrlf && /(?:^|[^\r])\n/.test(content)
+  const previewLineNo = headings[0]?.line ?? 1
+  const previewStart = lineStarts[previewLineNo - 1] ?? 0
+  const previewEnd = content.indexOf('\n', previewStart)
+  const previewLine = content.slice(previewStart, previewEnd < 0 ? content.length : previewEnd).replace(/\r$/, '')
   const wordCount: WordCountStats = {
     words: countWords(body),
     characters: body.length,
@@ -365,6 +379,9 @@ export function parseMarkdownNote(content: string): NoteSnapshot {
     bodyStart,
     bodyStartLine,
     lineEnding,
+    hasMixedLineEndings: hasCrlf && hasBareLf,
+    previewLine,
+    previewLineNo,
     headings,
     wikilinks,
     markdownLinks,

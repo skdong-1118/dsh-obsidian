@@ -14,7 +14,7 @@ export interface IndexedFile {
   ext: string
   mtimeMs: number
   size: number
-  content?: string
+  /** Compact parsed AST summary for Markdown notes (raw content is NOT retained in RAM). */
   snapshot?: NoteSnapshot
 }
 
@@ -58,6 +58,18 @@ export interface TaskQueryFilter {
   limit?: number
 }
 
+export interface VaultIndexStats {
+  initialized: boolean
+  watcherActive: boolean
+  watchedDirs: number
+  totalFiles: number
+  markdownNotes: number
+  tags: number
+  unresolvedLinks: number
+  orphans: number
+  lastScanMs: number
+}
+
 interface GraphCache {
   resolver: LinkResolver
   backlinksByTarget: Map<string, Backlink[]>
@@ -81,12 +93,6 @@ async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => 
   await Promise.all(workers)
 }
 
-function extractLineSnippet(content: string, from: number, to: number): string {
-  const start = content.lastIndexOf('\n', from) + 1
-  const end = content.indexOf('\n', to)
-  return content.slice(start, end < 0 ? content.length : end).trim()
-}
-
 function classifyValueType(value: unknown): string {
   if (value === null) return 'null'
   if (Array.isArray(value)) return 'list'
@@ -106,53 +112,104 @@ export class VaultIndex {
   private initialized = false
   private buildPromise: Promise<void> | null = null
   private graphCache: GraphCache | null = null
-  private watcher: FSWatcher | null = null
+  private readonly dirWatchers = new Map<string, FSWatcher>()
+  private watcherEnabled = false
   private watcherActive = false
   private readonly dirtyPaths = new Set<string>()
   private fullRescanNeeded = false
   private flushTimer: ReturnType<typeof setTimeout> | null = null
+  private lastScanMs = 0
 
   constructor(
     readonly vaultRoot: string,
     readonly policy: VaultPolicy,
   ) {}
 
+  /**
+   * Attaches precision per-directory fs.watch handlers only on non-excluded directories.
+   * Avoids exhausting Linux inotify watches on .git/objects, .obsidian/plugins, or .trash.
+   */
   startWatching(): boolean {
-    if (this.watcher) return this.watcherActive
+    if (this.watcherEnabled) return this.watcherActive
+    this.watcherEnabled = true
+    const ok = this.watchDirectory(this.vaultRoot)
+    if (ok) {
+      this.watcherActive = true
+      void this.attachSubdirWatchers(this.vaultRoot)
+    } else {
+      this.watcherActive = false
+    }
+    return this.watcherActive
+  }
+
+  private watchDirectory(absDir: string): boolean {
+    if (this.dirWatchers.has(absDir)) return true
     try {
-      this.watcher = watch(this.vaultRoot, { recursive: true }, (_eventType, filename) => {
+      const watcher = watch(absDir, { persistent: false }, (eventType, filename) => {
         if (!filename) {
           this.fullRescanNeeded = true
           this.invalidateGraph()
           return
         }
-        const rel = normalizeVaultPath(String(filename))
-        const segments = rel.split('/')
-        if (segments.some(seg => isIgnoredVaultEntry(seg, this.policy))) return
+        const entryName = String(filename)
+        if (isIgnoredVaultEntry(entryName, this.policy)) return
+        // On macOS/BSD kqueue, directory changes can fire with the directory's own basename.
+        if (eventType === 'change' && entryName === path.basename(absDir)) {
+          this.fullRescanNeeded = true
+          this.invalidateGraph()
+          return
+        }
+        const full = path.join(absDir, entryName)
+        const rel = normalizeVaultPath(path.relative(this.vaultRoot, full))
+        if (!rel || rel.startsWith('..')) return
         this.dirtyPaths.add(rel)
         this.invalidateGraph()
         this.scheduleFlush()
       })
-      this.watcher.on('error', () => {
-        this.watcherActive = false
+      watcher.on('error', () => {
+        this.unwatchDirectory(absDir)
         this.fullRescanNeeded = true
       })
-      this.watcherActive = true
+      this.dirWatchers.set(absDir, watcher)
       return true
     } catch {
-      this.watcherActive = false
       return false
     }
   }
 
+  private unwatchDirectory(absDir: string): void {
+    const existing = this.dirWatchers.get(absDir)
+    if (existing) {
+      existing.close()
+      this.dirWatchers.delete(absDir)
+    }
+  }
+
+  private async attachSubdirWatchers(absDir: string): Promise<void> {
+    if (!this.watcherEnabled) return
+    this.watchDirectory(absDir)
+    let entries
+    try {
+      entries = await readdir(absDir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!this.watcherEnabled) return
+      if (!entry.isDirectory() || isIgnoredVaultEntry(entry.name, this.policy)) continue
+      await this.attachSubdirWatchers(path.join(absDir, entry.name))
+    }
+  }
+
   close(): void {
+    this.watcherEnabled = false
+    this.watcherActive = false
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
     }
-    this.watcher?.close()
-    this.watcher = null
-    this.watcherActive = false
+    for (const watcher of this.dirWatchers.values()) watcher.close()
+    this.dirWatchers.clear()
   }
 
   private scheduleFlush(): void {
@@ -170,11 +227,16 @@ export class VaultIndex {
     this.graphCache = null
   }
 
-  /** Notify the index after an internal mutation so reads see changes immediately without waiting for fs.watch. */
   async notifyChanged(rel: string): Promise<void> {
     const normalized = normalizeVaultPath(rel)
     if (!this.initialized) return
     await this.refreshSingle(normalized)
+    if (this.watcherEnabled) {
+      const parentDir = path.dirname(path.resolve(this.vaultRoot, normalized))
+      if (!this.dirWatchers.has(parentDir)) {
+        await this.attachSubdirWatchers(this.vaultRoot)
+      }
+    }
     this.invalidateGraph()
   }
 
@@ -199,7 +261,7 @@ export class VaultIndex {
 
     if (this.watcherActive && !this.fullRescanNeeded) {
       await this.flushDirty(signal)
-      return
+      if (!this.fullRescanNeeded) return
     }
 
     await this.fullScan(signal)
@@ -222,11 +284,16 @@ export class VaultIndex {
       info = await stat(abs)
     } catch {
       this.removeEntry(rel)
+      // If a watched directory disappeared, clean up its watcher and any nested entries.
+      if (this.dirWatchers.has(abs)) {
+        this.unwatchDirectory(abs)
+        this.fullRescanNeeded = true
+      }
       return
     }
     if (!info.isFile()) {
       if (info.isDirectory()) {
-        // Directory created/renamed: mark full rescan so nested files are picked up cleanly.
+        if (this.watcherEnabled) await this.attachSubdirWatchers(abs)
         this.fullRescanNeeded = true
       } else {
         this.removeEntry(rel)
@@ -268,14 +335,18 @@ export class VaultIndex {
     }
     const content = await readFile(abs, { encoding: 'utf8', signal })
     const snapshot = parseMarkdownNote(content)
-    return { path: rel, abs, ext, mtimeMs, size, content, snapshot }
+    return { path: rel, abs, ext, mtimeMs, size, snapshot }
   }
 
   private async fullScan(signal?: AbortSignal): Promise<void> {
+    const start = performance.now()
     const discovered = new Map<string, { abs: string; mtimeMs: number; size: number }>()
+    const activeDirs = new Set<string>()
 
     const visit = async (dir: string): Promise<void> => {
       signal?.throwIfAborted()
+      activeDirs.add(dir)
+      if (this.watcherEnabled) this.watchDirectory(dir)
       let entries
       try {
         entries = await readdir(dir, { withFileTypes: true })
@@ -307,6 +378,13 @@ export class VaultIndex {
     await visit(this.vaultRoot)
     signal?.throwIfAborted()
 
+    // Close watchers on directories that no longer exist
+    if (this.watcherEnabled) {
+      for (const watched of [...this.dirWatchers.keys()]) {
+        if (!activeDirs.has(watched)) this.unwatchDirectory(watched)
+      }
+    }
+
     let changed = false
     for (const existingPath of [...this.files.keys()]) {
       if (!discovered.has(existingPath)) {
@@ -334,7 +412,24 @@ export class VaultIndex {
     this.initialized = true
     this.fullRescanNeeded = false
     this.dirtyPaths.clear()
+    this.lastScanMs = Math.round(performance.now() - start)
     if (changed || !this.graphCache) this.invalidateGraph()
+  }
+
+  getStats(): VaultIndexStats {
+    const mdFiles = this.getMarkdownFiles()
+    const graph = this.initialized ? this.ensureGraph() : null
+    return {
+      initialized: this.initialized,
+      watcherActive: this.watcherActive,
+      watchedDirs: this.dirWatchers.size,
+      totalFiles: this.files.size,
+      markdownNotes: mdFiles.length,
+      tags: this.initialized ? this.getTags().length : 0,
+      unresolvedLinks: graph ? graph.unresolved.length : 0,
+      orphans: graph ? graph.orphans.length : 0,
+      lastScanMs: this.lastScanMs,
+    }
   }
 
   getAllFiles(): IndexedFile[] {
@@ -380,6 +475,36 @@ export class VaultIndex {
     }))
   }
 
+  /**
+   * Returns only Markdown files whose parsed wikilinks or Markdown links could
+   * possibly reference `fromPath`, avoiding full-vault re-reads during move().
+   */
+  getCandidateLinkFiles(fromPath: string): IndexedFile[] {
+    const normalizedFrom = normalizeVaultPath(fromPath)
+    const baseName = path.posix.basename(normalizedFrom).toLowerCase()
+    const baseStem = noteTitleFromPath(normalizedFrom).toLowerCase()
+    const out: IndexedFile[] = []
+    for (const file of this.getMarkdownFiles()) {
+      const snap = file.snapshot!
+      const wikiHit = snap.wikilinks.some((l) => {
+        const lower = normalizeVaultPath(l.target).toLowerCase()
+        const tail = lower.split('/').pop() ?? lower
+        return tail === baseStem || tail === baseName
+      })
+      if (wikiHit) {
+        out.push(file)
+        continue
+      }
+      const mdHit = snap.markdownLinks.some((l) => {
+        const lower = normalizeVaultPath(l.target).toLowerCase()
+        const tail = lower.split('/').pop() ?? lower
+        return tail === baseName || tail === baseStem
+      })
+      if (mdHit) out.push(file)
+    }
+    return out
+  }
+
   private ensureGraph(): GraphCache {
     if (this.graphCache) return this.graphCache
     const mdFiles = this.getMarkdownFiles()
@@ -396,7 +521,6 @@ export class VaultIndex {
 
     for (const file of mdFiles) {
       const snapshot = file.snapshot!
-      const content = file.content ?? ''
       const outgoing: OutgoingLinkInfo[] = []
       const seenTargetsInFile = new Set<string>()
       const sourceDir = path.posix.dirname(file.path)
@@ -420,12 +544,11 @@ export class VaultIndex {
             list.push({
               path: file.path,
               title: noteTitleFromPath(file.path),
-              snippet: extractLineSnippet(content, link.targetFrom, link.targetTo),
+              snippet: link.snippet,
             })
             backlinksByTarget.set(tk, list)
           }
         } else {
-          // Track unresolved wikilinks (excluding non-md asset embeds that exist as files)
           const assetCandidate = this.getFile(link.target)
           if (!assetCandidate) {
             const uk = targetKey(link.target)

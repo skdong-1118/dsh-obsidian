@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { registerTool } from './register-tool.js'
 import { run } from './spawn.js'
+import type { CompanionVaultTarget } from './defuddle.js'
 
 const json = { type: 'boolean', description: 'Request native JSON output.' } as const
 const text = (description: string) => ({ type: 'string', description }) as const
@@ -38,23 +39,36 @@ const commands = {
 
 const accountCommands = new Set(['sync-list-local', 'sync-list-remote', 'sync-create-remote', 'publish-list-sites', 'publish-create-site'])
 
-export function registerHeadless(ctx: Context, vaultRoot: string): (() => void)[] {
-  return Object.entries(commands).map(([command, parameters]) => registerTool(ctx, defineTool({
-    name: 'obsidian_headless_' + command.replaceAll('-', '_'),
-    description: 'Use Obsidian Headless: ob ' + command + (accountCommands.has(command) ? ' (account scope).' : ' for the configured vault.'),
-    parameters,
-    output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
-    execute: async (args, execution) => {
-      const argv = [command]
-      if (!accountCommands.has(command)) argv.push('--path', vaultRoot)
-      for (const [key, value] of Object.entries(args)) {
-        if (!Object.hasOwn(parameters, key)) throw new Error('Unknown ob parameter: ' + key)
-        if (value === true) argv.push('--' + key)
-        else if (typeof value === 'string') argv.push('--' + key + '=' + value)
-      }
-      if (command === 'publish' && !argv.includes('--yes')) argv.push('--dry-run')
-      const { stdout, stderr } = await run('ob', argv, { cwd: vaultRoot, signal: execution.signal })
-      return stdout || stderr
-    },
-  })))
+export function registerHeadless(ctx: Context, target: CompanionVaultTarget): (() => void)[] {
+  const resolveRoot = typeof target === 'string' ? () => target : target.resolveRoot
+  const multiVaultNames = typeof target !== 'string' && target.vaultNames && target.vaultNames.length > 1 ? target.vaultNames : undefined
+
+  return Object.entries(commands).map(([command, parameters]) => {
+    const isAccount = accountCommands.has(command)
+    const allowTargetVault = Boolean(multiVaultNames && !isAccount && !Object.hasOwn(parameters, 'vault'))
+    const fullParams: ParameterSchemaSpec = allowTargetVault
+      ? { ...parameters, targetVault: { type: 'string', enum: [...multiVaultNames!], description: `Local configured vault (${multiVaultNames!.join(', ')}).` } }
+      : parameters
+
+    return registerTool(ctx, defineTool({
+      name: 'obsidian_headless_' + command.replaceAll('-', '_'),
+      description: 'Use Obsidian Headless: ob ' + command + (isAccount ? ' (account scope).' : ' for the configured vault.'),
+      parameters: fullParams,
+      output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+      execute: async (args: any, execution) => {
+        const vaultRoot = resolveRoot(allowTargetVault ? args.targetVault : undefined)
+        const argv = [command]
+        if (!isAccount) argv.push('--path', vaultRoot)
+        for (const [key, value] of Object.entries(args)) {
+          if (key === 'targetVault' && allowTargetVault) continue
+          if (!Object.hasOwn(parameters, key)) throw new Error('Unknown ob parameter: ' + key)
+          if (value === true) argv.push('--' + key)
+          else if (typeof value === 'string') argv.push('--' + key + '=' + value)
+        }
+        if (command === 'publish' && !argv.includes('--yes')) argv.push('--dry-run')
+        const { stdout, stderr } = await run('ob', argv, { cwd: vaultRoot, signal: execution.signal })
+        return stdout || stderr
+      },
+    }))
+  })
 }

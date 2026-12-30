@@ -8,6 +8,7 @@ import type { TrashEntry } from './storage/fs-store.js'
 import type { TemplateRef } from './obsidian/templates.js'
 import type { WordCountStats } from './parser/markdown.js'
 import type { GitHistoryOptions, GitHistoryResult } from './obsidian/git-history.js'
+import type { VaultHealthReport } from './obsidian/health.js'
 
 export const baseFormats = ['json', 'csv', 'tsv', 'md', 'paths'] as const
 export interface BaseQueryTarget {
@@ -35,6 +36,9 @@ export interface ReadResult {
   content: string
   etag?: string
   wordCount?: WordCountStats
+  binary?: boolean
+  size?: number
+  mimeType?: string
 }
 
 export interface FrontmatterData {
@@ -48,9 +52,9 @@ export interface TagRef { tag: string; count: number }
 
 export interface WriteResult { path: string; created: boolean; etag?: string }
 export interface AppendResult { path: string; etag?: string }
-export interface MoveResult { from: string; to: string; linksUpdated: boolean }
+export interface MoveResult { from: string; to: string; linksUpdated: boolean; dryRun?: boolean; affectedFiles?: string[] }
 export interface DeleteResult { path: string; trashedTo: string }
-export interface PatchResult { path: string; applied: number; etag: string }
+export interface PatchResult { path: string; applied: number; etag: string; dryRun?: boolean; preview?: string }
 export interface SectionEditResult { path: string; etag: string }
 
 export interface DailyNoteOptions {
@@ -130,9 +134,9 @@ export interface VaultAccess {
   mutateCanvas?(path: string, operations: readonly CanvasMutationOp[], expectedEtag?: string): Promise<{ path: string; ids: string[]; etag: string }>
   write(path: string, content: string, opts?: { expectedEtag?: string }): Promise<WriteResult>
   append(path: string, content: string): Promise<AppendResult>
-  patch?(path: string, edits: readonly PatchOperation[], expectedEtag?: string): Promise<PatchResult>
+  patch?(path: string, edits: readonly PatchOperation[], expectedEtag?: string, opts?: { dryRun?: boolean }): Promise<PatchResult>
   editSection?(path: string, opts: SectionEditOptions, expectedEtag?: string): Promise<SectionEditResult>
-  move(from: string, to: string, signal?: AbortSignal): Promise<MoveResult>
+  move(from: string, to: string, signal?: AbortSignal, opts?: { dryRun?: boolean }): Promise<MoveResult>
   delete(path: string): Promise<DeleteResult>
   trash?(action: 'list' | 'restore', opts?: { trashPath?: string; destination?: string }): Promise<TrashActionResult>
   setProperty(path: string, key: string, value: JsonValue): Promise<FrontmatterData>
@@ -146,4 +150,5 @@ export interface VaultAccess {
   updateTask?(target: { path?: string; daily?: boolean; date?: string }, spec: TaskUpdateSpec, expectedEtag?: string): Promise<TaskUpdateResponse>
   templates?(action: 'list' | 'render' | 'create', opts?: TemplateActionOptions): Promise<TemplateActionResult>
   gitHistory?(action: 'status' | 'log' | 'diff' | 'show', opts?: GitHistoryOptions, signal?: AbortSignal): Promise<GitHistoryResult>
+  health?(opts?: { audit?: boolean }, signal?: AbortSignal): Promise<VaultHealthReport>
 }

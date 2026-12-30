@@ -24,6 +24,19 @@ function appendLink(text: string, vaultName: string | undefined, filePath: strin
   return uri ? `${text}\n${uri}` : text
 }
 
+const MAX_READ_RENDER_CHARS = 24_000
+const MAX_SEARCH_LINE_CHARS = 300
+
+function truncateReadRender(text: string): string {
+  if (text.length <= MAX_READ_RENDER_CHARS) return text
+  const omitted = text.length - MAX_READ_RENDER_CHARS
+  return `${text.slice(0, MAX_READ_RENDER_CHARS)}\n\n... [truncated ${omitted} chars; use obsidian_read with mode:"outline", mode:"section", or mode:"range" to inspect specific parts]`
+}
+
+function truncateSearchLine(line: string): string {
+  return line.length <= MAX_SEARCH_LINE_CHARS ? line : line.slice(0, MAX_SEARCH_LINE_CHARS) + '…'
+}
+
 export function registerTools(
   ctx: Context,
   access: VaultAccess,
@@ -41,14 +54,16 @@ export function registerTools(
     return { access, clientVaultName: options.clientVaultName }
   }
 
-  const withVault = (params: ParameterSchemaSpec): ParameterSchemaSpec =>
+  const withVault = (params: ParameterSchemaSpec, opts: { allowAll?: boolean } = {}): ParameterSchemaSpec =>
     multiVault && registry
       ? {
           ...params,
           vault: {
             type: 'string',
-            enum: registry.names,
-            description: `Target vault name (${registry.names.join(', ')}). Omit to use the default vault "${registry.primary.name}".`,
+            enum: opts.allowAll ? [...registry.names, '*'] : registry.names,
+            description: opts.allowAll
+              ? `Target vault name (${registry.names.join(', ')}) or "*" to query all configured vaults. Omit to use default "${registry.primary.name}".`
+              : `Target vault name (${registry.names.join(', ')}). Omit to use the default vault "${registry.primary.name}".`,
           },
         }
       : params
@@ -118,13 +133,14 @@ export function registerTools(
       frontmatter: { type: 'object', additionalProperties: true, description: 'Optional frontmatter key/value filter, e.g. {"status":"active"}.' },
       context: { type: 'integer', description: 'Lines of context before/after each match (default 1).' },
       limit: { type: 'integer', description: 'Maximum matches to return (default 50).' },
-    }),
+    }, { allowAll: true }),
     output: {
       schema: {
         type: 'array',
         items: {
           type: 'object', additionalProperties: false,
           properties: {
+            vault: { type: 'string' },
             path: { type: 'string', required: true },
             line: { type: 'integer', required: true },
             lineText: { type: 'string', required: true },
@@ -134,29 +150,40 @@ export function registerTools(
         },
       },
       render: (args: any, value: any) => {
-        const vaultName = resolveTarget(args?.vault).clientVaultName
-        return value.length === 0
-          ? [{ type: 'text', text: 'No matches.' }]
-          : [{
-            type: 'text',
-            text: value.map((h: any) => {
-              const uri = obsidianUri(vaultName, h.path)
-              return uri ? `${h.path}:${h.line}: ${h.lineText} (${uri})` : `${h.path}:${h.line}: ${h.lineText}`
-            }).join('\n'),
-          }]
+        if (value.length === 0) return [{ type: 'text', text: 'No matches.' }]
+        return [{
+          type: 'text',
+          text: value.map((h: any) => {
+            const target = resolveTarget(h.vault ?? args?.vault)
+            const uri = obsidianUri(target.clientVaultName, h.path)
+            const prefix = h.vault ? `[${h.vault}] ` : ''
+            const snippet = truncateSearchLine(h.lineText)
+            return uri ? `${prefix}${h.path}:${h.line}: ${snippet} (${uri})` : `${prefix}${h.path}:${h.line}: ${snippet}`
+          }).join('\n'),
+        }]
       },
     },
-    execute: (args: any, execution) => resolveTarget(args.vault).access.search(
-      args.query,
-      {
+    execute: async (args: any, execution) => {
+      const searchOpts = {
         dir: args.dir,
         context: args.context,
         limit: args.limit,
         ...(args.tag !== undefined ? { tag: args.tag } : {}),
         ...(args.frontmatter !== undefined ? { frontmatter: args.frontmatter } : {}),
-      },
-      execution.signal,
-    ),
+      }
+      if (args.vault === '*' && registry) {
+        const limit = args.limit ?? 50
+        const perVault = await Promise.all(
+          registry.names.map(async (name) => {
+            const entry = registry.resolve(name)
+            const hits = await entry.access.search(args.query, searchOpts, execution.signal)
+            return hits.map((h) => ({ ...h, vault: entry.name }))
+          }),
+        )
+        return perVault.flat().slice(0, limit)
+      }
+      return resolveTarget(args.vault).access.search(args.query, searchOpts, execution.signal)
+    },
   })))
 
   unregister.push(registerTool(ctx, defineTool({
@@ -178,6 +205,9 @@ export function registerTools(
           frontmatter: { type: 'json', required: true },
           content: { type: 'string', required: true },
           etag: { type: 'string' },
+          binary: { type: 'boolean' },
+          size: { type: 'integer' },
+          mimeType: { type: 'string' },
           wordCount: {
             type: 'object', additionalProperties: false,
             properties: {
@@ -190,7 +220,7 @@ export function registerTools(
       },
       render: (args: any, value: any) => [{
         type: 'text',
-        text: appendLink(value.content, resolveTarget(args?.vault).clientVaultName, value.path),
+        text: appendLink(truncateReadRender(value.content), resolveTarget(args?.vault).clientVaultName, value.path),
       }],
     },
     execute: (args: any) => {
@@ -303,10 +333,11 @@ export function registerTools(
 
   unregister.push(registerTool(ctx, defineTool({
     name: 'obsidian_move',
-    description: 'Move or rename a note. [[wikilinks]], Markdown links, and Canvas file references pointing to it are updated automatically.',
+    description: 'Move or rename a note or attachment. [[wikilinks]], embeds, Markdown links, and Canvas file references pointing to it are updated automatically. Pass dryRun: true to preview affected files.',
     parameters: withVault({
       from: { type: 'string', required: true, description: 'Current path relative to the vault root.' },
       to: { type: 'string', required: true, description: 'Destination path relative to the vault root.' },
+      dryRun: { type: 'boolean', description: 'Preview affected referencing files without moving or modifying any file.' },
     }),
     output: {
       schema: {
@@ -315,14 +346,24 @@ export function registerTools(
           from: { type: 'string', required: true },
           to: { type: 'string', required: true },
           linksUpdated: { type: 'boolean', required: true },
+          dryRun: { type: 'boolean' },
+          affectedFiles: { type: 'array', items: { type: 'string' } },
         },
       },
-      render: (args: any, value: any) => [{
-        type: 'text',
-        text: appendLink(`Moved ${value.from} to ${value.to}${value.linksUpdated ? ' (links updated)' : ''}`, resolveTarget(args?.vault).clientVaultName, value.to),
-      }],
+      render: (args: any, value: any) => {
+        if (value.dryRun) {
+          const list = value.affectedFiles?.length ? `\nAffected files: ${value.affectedFiles.join(', ')}` : '\nNo referencing files affected.'
+          return [{ type: 'text', text: `[Dry run] Would move ${value.from} -> ${value.to}${list}` }]
+        }
+        return [{
+          type: 'text',
+          text: appendLink(`Moved ${value.from} to ${value.to}${value.linksUpdated ? ' (links updated)' : ''}`, resolveTarget(args?.vault).clientVaultName, value.to),
+        }]
+      },
     },
-    execute: (args: any, execution) => resolveTarget(args.vault).access.move(args.from, args.to, execution.signal),
+    execute: (args: any, execution) => args.dryRun
+      ? resolveTarget(args.vault).access.move(args.from, args.to, execution.signal, { dryRun: true })
+      : resolveTarget(args.vault).access.move(args.from, args.to, execution.signal),
   })))
 
   unregister.push(registerTool(ctx, defineTool({
@@ -484,6 +525,7 @@ export function registerTools(
           description: 'Ordered list of exact find/replace edits.',
         },
         expectedEtag: { type: 'string', description: 'Optional ETag from obsidian_read to guard against concurrent external edits.' },
+        dryRun: { type: 'boolean', description: 'Validate edits and preview changes without modifying the file.' },
       }),
       output: {
         schema: {
@@ -492,14 +534,20 @@ export function registerTools(
             path: { type: 'string', required: true },
             applied: { type: 'integer', required: true },
             etag: { type: 'string', required: true },
+            dryRun: { type: 'boolean' },
+            preview: { type: 'string' },
           },
         },
         render: (args: any, result) => [{
           type: 'text',
-          text: appendLink(`Patched ${result.path} (${result.applied} change${result.applied === 1 ? '' : 's'})`, resolveTarget(args?.vault).clientVaultName, result.path),
+          text: result.dryRun
+            ? `[Dry run] Would apply ${result.applied} change(s) to ${result.path}:\n${result.preview ?? ''}`
+            : appendLink(`Patched ${result.path} (${result.applied} change${result.applied === 1 ? '' : 's'})`, resolveTarget(args?.vault).clientVaultName, result.path),
         }],
       },
-      execute: (args: any) => resolveTarget(args.vault).access.patch!(args.path, args.edits, args.expectedEtag),
+      execute: (args: any) => args.dryRun
+        ? resolveTarget(args.vault).access.patch!(args.path, args.edits, args.expectedEtag, { dryRun: true })
+        : resolveTarget(args.vault).access.patch!(args.path, args.edits, args.expectedEtag),
     })))
   }
 
@@ -670,7 +718,7 @@ export function registerTools(
   if (access.queryTasks) {
     unregister.push(registerTool(ctx, defineTool({
       name: 'obsidian_tasks_query',
-      description: 'Query Markdown tasks across the vault, a folder, a single note, or a daily note using the in-memory index.',
+      description: 'Query Markdown tasks across the vault (or all vaults with vault:"*"), a folder, a single note, or a daily note using the in-memory index.',
       parameters: withVault({
         path: { type: 'string', description: 'Single vault-relative note path.' },
         dir: { type: 'string', description: 'Subdirectory to filter tasks.' },
@@ -682,14 +730,27 @@ export function registerTools(
         heading: { type: 'string', description: 'Filter tasks under a specific heading.' },
         query: { type: 'string', description: 'Case-insensitive substring filter on task text.' },
         limit: { type: 'integer', description: 'Maximum tasks to return (default 200).' },
-      }),
+      }, { allowAll: true }),
       output: {
         schema: { type: 'array', items: { type: 'json' } },
         render: (_args, value: any) => value.length === 0
           ? [{ type: 'text', text: 'No matching tasks.' }]
-          : [{ type: 'text', text: value.map((t: any) => `${t.path}:${t.line} [${t.status}] ${t.text}`).join('\n') }],
+          : [{ type: 'text', text: value.map((t: any) => `${t.vault ? `[${t.vault}] ` : ''}${t.path}:${t.line} [${t.status}] ${t.text}`).join('\n') }],
       },
-      execute: (args: any, execution) => resolveTarget(args.vault).access.queryTasks!(args, execution.signal) as unknown as Promise<JsonValue[]>,
+      execute: async (args: any, execution) => {
+        if (args.vault === '*' && registry) {
+          const limit = args.limit ?? 200
+          const perVault = await Promise.all(
+            registry.names.map(async (name) => {
+              const entry = registry.resolve(name)
+              const items = await entry.access.queryTasks!(args, execution.signal)
+              return items.map((t) => ({ ...t, vault: entry.name }))
+            }),
+          )
+          return perVault.flat().slice(0, limit) as unknown as JsonValue[]
+        }
+        return resolveTarget(args.vault).access.queryTasks!(args, execution.signal) as unknown as Promise<JsonValue[]>
+      },
     })))
   }
 
@@ -866,6 +927,39 @@ export function registerTools(
     })))
   }
 
+  if (access.health) {
+    unregister.push(registerTool(ctx, defineTool({
+      name: 'obsidian_vault_health',
+      description: 'Inspect vault health, live index & watcher stats, detected host binaries (rg/git/companions), Git dirty state, and run a Samba/Windows filename, case-collision, symlink, and mixed line-ending audit.',
+      parameters: withVault({
+        audit: { type: 'boolean', description: 'Run full Samba/Windows compatibility scan across vault files (default true).' },
+      }),
+      output: {
+        schema: { type: 'json' },
+        render: (_args, value: any) => {
+          const lines = [
+            `Vault: ${value.vaultRoot}`,
+            `Index: ${value.index.markdownNotes} notes / ${value.index.totalFiles} files, watcher=${value.index.watcherActive ? `on (${value.index.watchedDirs} dirs)` : 'off'}, scan=${value.index.lastScanMs}ms`,
+            `Tools: rg=${value.externalTools.rg}, git=${value.externalTools.git}, defuddle=${value.externalTools.defuddle}, knap=${value.externalTools.knap}, ob=${value.externalTools.ob}`,
+          ]
+          if (value.git.isGitRepo) {
+            lines.push(`Git: ${value.git.branch ?? 'repo'} (${value.git.dirty ? `${value.git.changedFiles} changed` : 'clean'})`)
+          }
+          if (value.sambaAudit) {
+            const a = value.sambaAudit
+            lines.push(
+              a.healthy
+                ? 'Samba audit: healthy (no filename, case-collision, symlink, or line-ending issues)'
+                : `Samba audit: ${a.invalidFilenames.length} invalid filenames, ${a.caseCollisions.length} case collisions, ${a.externalSymlinks.length} external symlinks, ${a.mixedLineEndings.length} mixed EOL files, ${a.sambaNoiseFiles.length} noise files`,
+            )
+          }
+          return [{ type: 'text', text: lines.join('\n') }]
+        },
+      },
+      execute: (args: any, execution) => resolveTarget(args.vault).access.health!({ audit: args.audit }, execution.signal) as unknown as Promise<JsonValue>,
+    })))
+  }
+
   if (access.queryBase) {
     unregister.push(registerTool(ctx, defineTool({
       name: 'obsidian_base_query',
@@ -903,8 +997,12 @@ export function registerTools(
     }
   }
 
-  if (companions.includes('defuddle')) unregister.push(registerDefuddle(ctx, access.vaultRoot))
-  if (companions.includes('knap')) unregister.push(...registerKnap(ctx, access.vaultRoot))
-  if (companions.includes('ob')) unregister.push(...registerHeadless(ctx, access.vaultRoot))
+  const companionTarget = multiVault && registry
+    ? { resolveRoot: (vault?: string) => registry.resolve(vault).vaultRoot, vaultNames: registry.names }
+    : access.vaultRoot
+
+  if (companions.includes('defuddle')) unregister.push(registerDefuddle(ctx, companionTarget))
+  if (companions.includes('knap')) unregister.push(...registerKnap(ctx, companionTarget))
+  if (companions.includes('ob')) unregister.push(...registerHeadless(ctx, companionTarget))
   return () => { for (const remove of unregister.reverse()) remove() }
 }

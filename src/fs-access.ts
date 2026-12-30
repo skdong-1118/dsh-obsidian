@@ -29,6 +29,7 @@ import { listVaultTemplates, renderVaultTemplate, resolveTemplatePath } from './
 import { updateTaskInContent, type TaskUpdateSpec } from './obsidian/tasks.js'
 import { queryBaseDocument } from './obsidian/bases-engine.js'
 import { queryGitHistory, type GitHistoryOptions, type GitHistoryResult } from './obsidian/git-history.js'
+import { inspectVaultHealth, type VaultHealthReport } from './obsidian/health.js'
 import type {
   AppendResult,
   Backlink,
@@ -157,17 +158,13 @@ export class FsAccess implements VaultAccess {
       const hits: SearchHit[] = []
       for (const file of files) {
         if (!matchesMetadata(file.path)) continue
-        const lines = (file.content ?? '').split(/\r?\n/)
-        const firstHeading = file.snapshot?.headings[0]
-        const lineNo = firstHeading?.line ?? 1
-        const idx = lineNo - 1
-        const ctxCount = opts?.context ?? 1
+        const snap = file.snapshot!
         hits.push({
           path: file.path,
-          line: lineNo,
-          lineText: lines[idx] ?? '',
-          contextBefore: lines.slice(Math.max(0, idx - ctxCount), idx),
-          contextAfter: lines.slice(idx + 1, idx + 1 + ctxCount),
+          line: snap.previewLineNo,
+          lineText: snap.previewLine,
+          contextBefore: [],
+          contextAfter: [],
         })
         if (hits.length >= limit) break
       }
@@ -192,6 +189,18 @@ export class FsAccess implements VaultAccess {
 
   async read(filePath: string, opts?: ReadSliceOptions): Promise<ReadResult> {
     const file = await this.store.readText(filePath)
+    if (file.binary) {
+      return {
+        path: file.path,
+        title: noteTitleFromPath(file.path),
+        frontmatter: null,
+        content: file.content,
+        etag: file.etag,
+        binary: true,
+        size: file.size,
+        mimeType: file.mimeType,
+      }
+    }
     const isMd = file.path.toLowerCase().endsWith('.md')
     if (isMd && opts && (opts.mode || opts.heading || opts.startLine !== undefined || opts.endLine !== undefined)) {
       const snapshot = parseMarkdownNote(file.content)
@@ -325,7 +334,24 @@ export class FsAccess implements VaultAccess {
     return { path: mutated.path, etag: mutated.etag }
   }
 
-  async patch(filePath: string, edits: readonly PatchOperation[], expectedEtag?: string): Promise<PatchResult> {
+  async patch(
+    filePath: string,
+    edits: readonly PatchOperation[],
+    expectedEtag?: string,
+    opts?: { dryRun?: boolean },
+  ): Promise<PatchResult> {
+    if (opts?.dryRun) {
+      const file = await this.store.readText(filePath)
+      if (expectedEtag !== undefined && file.etag !== expectedEtag) {
+        throw new Error(`File "${file.path}" changed on disk (expected etag ${expectedEtag}, actual ${file.etag}). Re-read before retrying.`)
+      }
+      const { content: next, applied } = patchNoteContent(file.content, edits)
+      validateVaultDocument(file.abs, next)
+      const preview = edits
+        .map((e, i) => `--- edit #${i + 1}\n- ${e.find}\n+ ${e.replace}`)
+        .join('\n')
+      return { path: file.path, applied, etag: file.etag, dryRun: true, preview }
+    }
     const mutated = await this.store.mutateText(
       filePath,
       (file) => {
@@ -352,19 +378,68 @@ export class FsAccess implements VaultAccess {
     return { path: mutated.path, etag: mutated.etag }
   }
 
-  async move(from: string, to: string, signal?: AbortSignal): Promise<MoveResult> {
+  async move(from: string, to: string, signal?: AbortSignal, opts?: { dryRun?: boolean }): Promise<MoveResult> {
     await this.index.ensureFresh(signal)
     const obsidianConfig = await readObsidianConfig(this.vaultRoot)
     const caseInsensitive = this.policy.caseInsensitive
 
-    const { canonical: canonicalFrom } = await this.store.resolveReadPath(from)
-    const { canonical: canonicalTo } = await this.store.resolveWritePath(to, { allowSamePath: canonicalFrom })
-    const notePaths = this.index.getMarkdownFiles().map((f) => f.path)
-    const resolveLink = createLinkResolver(notePaths, caseInsensitive)
+    const { abs: fromAbs, canonical: canonicalFrom } = await this.store.resolveReadPath(from)
+    const { abs: toAbs, canonical: canonicalTo } = await this.store.resolveWritePath(to, { allowSamePath: canonicalFrom })
+    if (!(await this.store.exists(fromAbs))) {
+      throw new Error(`Move source does not exist: ${canonicalFrom}`)
+    }
+    if (await this.store.exists(toAbs) && !sameNotePath(canonicalFrom, canonicalTo, caseInsensitive)) {
+      throw new Error(`Move destination already exists: ${canonicalTo}`)
+    }
+
+    const isMdTarget = /\.md$/i.test(canonicalFrom)
+    const poolPaths = isMdTarget
+      ? this.index.getMarkdownFiles().map((f) => f.path)
+      : this.index.getAllFiles().map((f) => f.path)
+    const resolveLink = createLinkResolver(poolPaths, caseInsensitive)
     const destinationResolver = createLinkResolver(
-      notePaths.map((p) => (sameNotePath(p, canonicalFrom, caseInsensitive) ? canonicalTo : p)),
+      poolPaths.map((p) => (sameNotePath(p, canonicalFrom, caseInsensitive) ? canonicalTo : p)),
       caseInsensitive,
     )
+
+    // Pre-filter via in-memory index to only Markdown notes that could reference canonicalFrom
+    const candidateFiles = this.index.getCandidateLinkFiles(canonicalFrom)
+    const canvasRefs = this.index.listFiles(undefined, 10_000, 'canvas')
+
+    if (opts?.dryRun) {
+      const affectedFiles: string[] = []
+      for (const file of candidateFiles) {
+        signal?.throwIfAborted()
+        const stored = await this.store.readText(file.path, signal)
+        const { changed } = rewriteNoteLinks(
+          stored.content,
+          canonicalFrom,
+          canonicalTo,
+          resolveLink,
+          destinationResolver,
+          {
+            caseInsensitive,
+            sourceFilePath: file.path,
+            newLinkFormat: obsidianConfig.app.newLinkFormat,
+            rewriteMarkdownLinks: true,
+          },
+        )
+        if (changed) affectedFiles.push(file.path)
+      }
+      for (const canvasRef of canvasRefs) {
+        signal?.throwIfAborted()
+        const stored = await this.store.readText(canvasRef.path, signal)
+        const { changed } = rewriteCanvasFileRefs(stored.content, canonicalFrom, canonicalTo, caseInsensitive)
+        if (changed) affectedFiles.push(canvasRef.path)
+      }
+      return {
+        from: canonicalFrom,
+        to: canonicalTo,
+        linksUpdated: affectedFiles.length > 0,
+        dryRun: true,
+        affectedFiles,
+      }
+    }
 
     const moved = await this.store.moveFile(canonicalFrom, canonicalTo)
     this.index.notifyDeleted(moved.from)
@@ -372,32 +447,31 @@ export class FsAccess implements VaultAccess {
 
     let linksUpdated = false
 
-    // Rewrite references across all Markdown notes (wikilinks, embeds, and markdown links)
-    for (const file of this.index.getMarkdownFiles()) {
+    for (const file of candidateFiles) {
       signal?.throwIfAborted()
-      const currentContent = file.content ?? (await this.store.readText(file.path, signal)).content
+      const targetFilePath = sameNotePath(file.path, moved.from, caseInsensitive) ? moved.to : file.path
+      const stored = await this.store.readText(targetFilePath, signal)
       const { content: next, changed } = rewriteNoteLinks(
-        currentContent,
+        stored.content,
         moved.from,
         moved.to,
         resolveLink,
         destinationResolver,
         {
           caseInsensitive,
-          sourceFilePath: file.path,
+          sourceFilePath: targetFilePath,
           newLinkFormat: obsidianConfig.app.newLinkFormat,
           rewriteMarkdownLinks: true,
         },
       )
       if (changed) {
-        await this.store.writeText(file.path, next, { preserveLineEnding: true })
-        await this.index.notifyChanged(file.path)
+        await this.store.writeText(targetFilePath, next, { preserveLineEnding: true })
+        await this.index.notifyChanged(targetFilePath)
         linksUpdated = true
       }
     }
 
-    // Also rewrite Canvas file-node references pointing to the moved file
-    for (const canvasRef of this.index.listFiles(undefined, 10_000, 'canvas')) {
+    for (const canvasRef of canvasRefs) {
       signal?.throwIfAborted()
       const stored = await this.store.readText(canvasRef.path, signal)
       const { content: next, changed } = rewriteCanvasFileRefs(stored.content, moved.from, moved.to, caseInsensitive)
@@ -657,7 +731,11 @@ export class FsAccess implements VaultAccess {
     }
 
     const stored = await this.store.readText(resolvedPath, signal)
-    return queryBaseDocument(stored.content, this.index, { view, format })
+    return queryBaseDocument(stored.content, this.index, {
+      view,
+      format,
+      baseFile: this.index.getFile(resolvedPath),
+    })
   }
 
   gitHistory(
@@ -666,5 +744,9 @@ export class FsAccess implements VaultAccess {
     signal?: AbortSignal,
   ): Promise<GitHistoryResult> {
     return queryGitHistory(this.vaultRoot, action, opts, signal)
+  }
+
+  health(opts?: { audit?: boolean }, signal?: AbortSignal): Promise<VaultHealthReport> {
+    return inspectVaultHealth(this.vaultRoot, this.policy, this.index, opts, signal)
   }
 }

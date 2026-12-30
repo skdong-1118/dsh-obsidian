@@ -87,7 +87,7 @@ describe('vaultWorkspaceOnly', () => {
     vi.mocked(setupAccess).mockResolvedValueOnce({ vaultRoot: nextVault, access: new FsAccess(nextVault, []) })
     h.emit('loader/volatile-update', undefined)
     expect(h.global.size).toBe(0)
-    await vi.waitFor(() => expect(inside.tools.size).toBe(28))
+    await vi.waitFor(() => expect(inside.tools.size).toBe(29))
     expect(outside.tools.size).toBe(0)
 
     h.dispose()

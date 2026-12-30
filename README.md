@@ -54,20 +54,21 @@ Windows 的 `vaultPath` 支持本地路径和 UNC 路径。库内文件可用正
 
 ### 本地笔记库（Linux Headless 原生引擎，无需桌面端）
 
-默认启用 **28 个本地原生工具**（配置多库时增加 `obsidian_vaults_list` 并在所有工具开放 `vault` 参数），由单遍 `@lezer/markdown` 解析器、增量内存索引和 Samba 安全存储层驱动，支持 ETag 乐观并发保护（避免覆盖 Windows Obsidian 经 Samba 进行的外部编辑）：
+默认启用 **29 个本地原生工具**（配置多库时增加 `obsidian_vaults_list`，并在所有工具开放 `vault` 参数；`obsidian_search` 与 `obsidian_tasks_query` 支持 `vault: "*"` 跨库检索），由单遍 `@lezer/markdown` 解析器、低内存增量索引（精准目录级 `fs.watch`，跳过 `.git`/`.obsidian`）和 Samba 安全存储层驱动，支持 ETag 乐观并发与二进制防误读保护：
 
 | 操作 | 工具 | 行为 |
 | --- | --- | --- |
-| 查找和读取 | `obsidian_list`、`obsidian_search`、`obsidian_read` | 默认列 Markdown，也可按扩展名列文件；`obsidian_search` 支持全文 + `tag` + `frontmatter` 复合过滤；`obsidian_read` 支持 `full`、`outline`、`frontmatter`、`section`（按标题路径）和 `range`（行范围）模式，并返回 `etag` 与字数统计。 |
-| 写入与精准编辑 | `obsidian_write`、`obsidian_append`、`obsidian_patch`、`obsidian_edit_section` | `obsidian_write` 支持 `expectedEtag` 防并发覆盖；`obsidian_patch` 支持局部精确替换；`obsidian_edit_section` 支持按标题追加/前插/替换或 Frontmatter 后前插。 |
+| 查找和读取 | `obsidian_list`、`obsidian_search`、`obsidian_read` | 默认列 Markdown，也可按扩展名列文件；`obsidian_search` 支持全文 + `tag` + `frontmatter` 复合过滤及多库 `vault: "*"`；`obsidian_read` 支持 `full`/`outline`/`frontmatter`/`section`/`range` 模式、二进制安全拦截与超长输出智能截断。 |
+| 写入与精准编辑 | `obsidian_write`、`obsidian_append`、`obsidian_patch`、`obsidian_edit_section` | `obsidian_write` 支持 `expectedEtag` 防并发覆盖；`obsidian_patch` 支持局部精确替换与 `dryRun: true` 预览；`obsidian_edit_section` 支持按标题追加/前插/替换或 Frontmatter 后前插。 |
 | 读写属性 | `obsidian_frontmatter`、`obsidian_set_property`、`obsidian_delete_property`、`obsidian_properties_batch` | 读取、单项或批量原子增删改 YAML 属性，保留注释与原有 LF/CRLF 换行符，并在写后回读核对。 |
 | 图谱、链接与元数据 | `obsidian_backlinks`、`obsidian_graph`、`obsidian_tags`、`obsidian_vault_metadata` | 由内存索引毫秒级查询反链、出链、未解析链接、孤立笔记、死胡同笔记、标签统计、全库属性与别名。 |
-| 日记、任务与模板 | `obsidian_daily_note`、`obsidian_tasks_query`、`obsidian_task_update`、`obsidian_vault_templates` | 直接读取库内 `.obsidian/daily-notes.json` 与 `.obsidian/templates.json`，无需桌面端即可操作日记、展开模板、查询和带文本校验地更新任务状态。 |
-| Bases 查询 | `obsidian_base_query` | 内置纯 JS Bases 视图查询引擎（支持 `filters`、`formulas`、`sort`、`order` 与 `json`/`csv`/`tsv`/`md`/`paths` 输出）；开启 `useCli` 时自动切换桌面原生引擎。 |
-| 移动与回收站 | `obsidian_move`、`obsidian_delete`、`obsidian_trash` | 移动/重命名时自动更新双链、`![[]]` 嵌入、Markdown 链接及 `.canvas` 文件节点引用，并遵循 `.obsidian/app.json` 链接格式；删除移入 `.trash/`，可用 `obsidian_trash` 查看与一键还原。 |
+| 日记、任务与模板 | `obsidian_daily_note`、`obsidian_tasks_query`、`obsidian_task_update`、`obsidian_vault_templates` | 直接读取库内 `.obsidian/daily-notes.json` 与 `.obsidian/templates.json`，无需桌面端即可操作日记、展开模板、跨库查询（`vault: "*"`）和带文本校验地更新任务状态。 |
+| Bases 查询 | `obsidian_base_query` | 内置纯 JS Bases 视图查询引擎（支持 `filters`、`today()`/`now()`/日期加减、`in`/数组字面量、`this.file`、`groupBy`、`displayName`、`formulas`、`sort` 与 `json`/`csv`/`tsv`/`md`/`paths` 输出）。 |
+| 移动与回收站 | `obsidian_move`、`obsidian_delete`、`obsidian_trash` | 移动/重命名笔记或附件时，基于索引候选集快速更新双链、`![[]]` 嵌入、Markdown 链接及 `.canvas` 文件节点引用，支持 `dryRun: true` 预览；删除移入 `.trash/`，可用 `obsidian_trash` 查看与一键还原。 |
 | 编辑 Canvas | `obsidian_canvas_add_node`、`obsidian_canvas_add_edge`、`obsidian_canvas_edit`、`obsidian_canvas_mutate` | 单项或原子批量增删改节点和连线（删除节点自动清理关联连线），保持完整 JSON Canvas 结构校验。 |
+| 健康诊断与 Samba 体检 | `obsidian_vault_health` | 返回索引与 `fs.watch` 状态、外部命令检测、Git 脏状态，并扫描存量库里的 Windows 非法文件名、大小写碰撞、库外符号链接、混合 LF/CRLF 行尾和 Samba 杂项文件。 |
 | Git 版本历史 | `obsidian_vault_history` | 当笔记库为 Git 仓库时，只读查询 `status`（含未提交的 Samba 外部修改）、`log`、`diff` 与指定历史版本 `show`。 |
-| 多库路由 | `obsidian_vaults_list`（多库启用） | 列出所有已配置笔记库；任意工具传 `vault` 参数即可跨库操作，并自动匹配各自库的 `clientVaultName` 生成 `obsidian://` 链接。 |
+| 多库路由 | `obsidian_vaults_list`（多库启用） | 列出所有已配置笔记库；任意工具（含伴随 CLI）传 `vault` 参数即可跨库操作，并自动匹配各自库的 `clientVaultName` 生成 `obsidian://` 链接。 |
 
 ### Obsidian 桌面 CLI
 

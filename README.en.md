@@ -54,20 +54,21 @@ On Windows, `vaultPath` accepts local and UNC paths. Vault-relative file paths a
 
 ### Local vault (Linux-native Headless Engine, no Desktop GUI required)
 
-Exposes **28 native local tools** by default (plus `obsidian_vaults_list` and per-tool `vault` routing when multiple vaults are configured), powered by a single-pass `@lezer/markdown` parser, incremental in-memory index, and Samba-safe storage with ETag optimistic concurrency:
+Exposes **29 native local tools** by default (plus `obsidian_vaults_list`, per-tool `vault` routing, and `vault: "*"` cross-vault search/tasks when multiple vaults are configured), powered by a single-pass `@lezer/markdown` parser, low-memory incremental index (per-directory `fs.watch` skipping `.git`/`.obsidian`), binary read guard, and Samba-safe storage with ETag optimistic concurrency:
 
 | Operation | Tools | Behavior |
 | --- | --- | --- |
-| Find and read | `obsidian_list`, `obsidian_search`, `obsidian_read` | List by extension; search supports full-text + `tag` + `frontmatter` compound filters; read supports `full`, `outline`, `frontmatter`, `section` (heading path), and `range` modes with `etag` and word counts. |
-| Write and surgical edit | `obsidian_write`, `obsidian_append`, `obsidian_patch`, `obsidian_edit_section` | `obsidian_write` supports `expectedEtag`; `obsidian_patch` performs exact search-and-replace; `obsidian_edit_section` appends, prepends, or replaces under a heading or right after frontmatter. |
+| Find and read | `obsidian_list`, `obsidian_search`, `obsidian_read` | List by extension; search supports full-text + `tag` + `frontmatter` compound filters and `vault: "*"`; read supports `full`, `outline`, `frontmatter`, `section`, and `range` modes, binary file protection, and smart truncation for oversized notes. |
+| Write and surgical edit | `obsidian_write`, `obsidian_append`, `obsidian_patch`, `obsidian_edit_section` | `obsidian_write` supports `expectedEtag`; `obsidian_patch` performs exact search-and-replace with `dryRun: true` preview; `obsidian_edit_section` appends, prepends, or replaces under a heading or right after frontmatter. |
 | Edit properties | `obsidian_frontmatter`, `obsidian_set_property`, `obsidian_delete_property`, `obsidian_properties_batch` | Read, update, or batch-mutate YAML frontmatter while preserving comments and LF/CRLF line endings, verified on disk. |
 | Graph, links & metadata | `obsidian_backlinks`, `obsidian_graph`, `obsidian_tags`, `obsidian_vault_metadata` | Instant in-memory queries for backlinks, outgoing links, unresolved links, orphans, deadends, tag counts, vault properties, and aliases. |
-| Daily notes, tasks & templates | `obsidian_daily_note`, `obsidian_tasks_query`, `obsidian_task_update`, `obsidian_vault_templates` | Reads `.obsidian/daily-notes.json` and `.obsidian/templates.json` directly on Linux for headless daily notes, template expansion, and text-verified task updates. |
-| Bases query | `obsidian_base_query` | Built-in pure-JS `.base` view query engine (`filters`, `formulas`, `sort`, `order`, `json`/`csv`/`tsv`/`md`/`paths`), or native Desktop CLI when `useCli` is enabled. |
-| Move and trash | `obsidian_move`, `obsidian_delete`, `obsidian_trash` | Rewrites wikilinks, embeds, Markdown links, and Canvas file nodes on move (honoring `.obsidian/app.json`); `obsidian_trash` lists and restores `.trash/`. |
+| Daily notes, tasks & templates | `obsidian_daily_note`, `obsidian_tasks_query`, `obsidian_task_update`, `obsidian_vault_templates` | Reads `.obsidian/daily-notes.json` and `.obsidian/templates.json` directly on Linux for headless daily notes, template expansion, cross-vault task queries (`vault: "*"`), and text-verified task updates. |
+| Bases query | `obsidian_base_query` | Built-in pure-JS `.base` view query engine (`filters`, `today()`/`now()`/date math, `in`/array literals, `this.file`, `groupBy`, `displayName`, `formulas`, `sort`, `json`/`csv`/`tsv`/`md`/`paths`). |
+| Move and trash | `obsidian_move`, `obsidian_delete`, `obsidian_trash` | Candidate-filtered rewriting of wikilinks, embeds, Markdown links, attachment references, and Canvas file nodes with `dryRun: true` preview; `obsidian_trash` lists and restores `.trash/`. |
 | Edit a Canvas | `obsidian_canvas_add_node`, `obsidian_canvas_add_edge`, `obsidian_canvas_edit`, `obsidian_canvas_mutate` | Single or atomic batch node/edge mutations with full JSON Canvas validation and cascading edge cleanup on node removal. |
+| Health & Samba audit | `obsidian_vault_health` | Reports index & watcher stats, host binary detection, Git dirty state, and audits existing files for Windows-illegal names, case collisions, external symlinks, mixed LF/CRLF line endings, and Samba noise. |
 | Git version history | `obsidian_vault_history` | Read-only Git `status`, `log`, `diff`, and historical `show` when the vault is a Git repository. |
-| Multi-vault routing | `obsidian_vaults_list` (multi-vault) | Lists all configured vaults; pass `vault` to any vault tool to target a specific vault and emit its `obsidian://` deep link. |
+| Multi-vault routing | `obsidian_vaults_list` (multi-vault) | Lists all configured vaults; pass `vault` to any vault or companion tool to target a specific vault and emit its `obsidian://` deep link. |
 
 ### Obsidian desktop CLI
 
