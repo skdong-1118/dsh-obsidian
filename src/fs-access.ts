@@ -28,6 +28,7 @@ import { expandObsidianTemplate, parseDateInput, resolveDailyNotePath } from './
 import { listVaultTemplates, renderVaultTemplate, resolveTemplatePath } from './obsidian/templates.js'
 import { updateTaskInContent, type TaskUpdateSpec } from './obsidian/tasks.js'
 import { queryBaseDocument } from './obsidian/bases-engine.js'
+import { queryGitHistory, type GitHistoryOptions, type GitHistoryResult } from './obsidian/git-history.js'
 import type {
   AppendResult,
   Backlink,
@@ -42,6 +43,7 @@ import type {
   PatchResult,
   ReadResult,
   SearchHit,
+  SearchQueryOptions,
   SectionEditResult,
   TagRef,
   TaskUpdateResponse,
@@ -93,18 +95,99 @@ export class FsAccess implements VaultAccess {
     return this.index.listFiles(baseDir, limit, ext)
   }
 
-  search(query: string, opts?: SearchOptions, signal?: AbortSignal): Promise<SearchHit[]> {
-    return searchVault(
+  async search(query: string, opts?: SearchOptions & SearchQueryOptions, signal?: AbortSignal): Promise<SearchHit[]> {
+    const tagFilter = opts?.tag?.replace(/^#/, '').trim().toLowerCase()
+    const fmFilter = opts?.frontmatter && Object.keys(opts.frontmatter).length > 0 ? opts.frontmatter : undefined
+    const hasMetaFilter = Boolean(tagFilter || fmFilter)
+    const trimmedQuery = query ?? ''
+
+    if (!hasMetaFilter) {
+      return searchVault(
+        this.vaultRoot,
+        this.excludeDirs,
+        trimmedQuery,
+        {
+          ...opts,
+          caseInsensitive: opts?.caseInsensitive ?? this.policy.caseInsensitive,
+          ignoreSambaNoise: opts?.ignoreSambaNoise ?? this.policy.ignoreSambaNoise,
+        },
+        signal,
+      )
+    }
+
+    const canonicalDir = opts?.dir ? (await this.store.resolveReadPath(opts.dir)).canonical : undefined
+    await this.index.ensureFresh(signal)
+
+    const matchesMetadata = (filePath: string): boolean => {
+      const entry = this.index.getFile(filePath)
+      if (!entry?.snapshot) return false
+      if (tagFilter) {
+        const hasTag = entry.snapshot.tags.some((t) => {
+          const tl = t.toLowerCase()
+          return tl === tagFilter || tl.startsWith(tagFilter + '/')
+        })
+        if (!hasTag) return false
+      }
+      if (fmFilter) {
+        const fm = entry.snapshot.frontmatter
+        if (!fm || typeof fm !== 'object' || Array.isArray(fm)) return false
+        for (const [k, expected] of Object.entries(fmFilter)) {
+          if (!Object.hasOwn(fm, k)) return false
+          const actual = (fm as Record<string, unknown>)[k]
+          if (typeof expected === 'string') {
+            if (Array.isArray(actual)) {
+              if (!actual.some((item) => String(item).toLowerCase() === expected.toLowerCase())) return false
+            } else if (String(actual ?? '').toLowerCase() !== expected.toLowerCase()) {
+              return false
+            }
+          } else if (Array.isArray(actual)) {
+            if (!actual.some((item) => isDeepStrictEqual(item, expected))) return false
+          } else if (!isDeepStrictEqual(actual, expected)) {
+            return false
+          }
+        }
+      }
+      return true
+    }
+
+    const limit = opts?.limit ?? 50
+    if (trimmedQuery === '') {
+      const files = this.index.getMarkdownFiles(canonicalDir)
+      files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+      const hits: SearchHit[] = []
+      for (const file of files) {
+        if (!matchesMetadata(file.path)) continue
+        const lines = (file.content ?? '').split(/\r?\n/)
+        const firstHeading = file.snapshot?.headings[0]
+        const lineNo = firstHeading?.line ?? 1
+        const idx = lineNo - 1
+        const ctxCount = opts?.context ?? 1
+        hits.push({
+          path: file.path,
+          line: lineNo,
+          lineText: lines[idx] ?? '',
+          contextBefore: lines.slice(Math.max(0, idx - ctxCount), idx),
+          contextAfter: lines.slice(idx + 1, idx + 1 + ctxCount),
+        })
+        if (hits.length >= limit) break
+      }
+      return hits
+    }
+
+    // Fetch a generous pool of text hits before applying metadata intersection
+    const rawHits = await searchVault(
       this.vaultRoot,
       this.excludeDirs,
-      query,
+      trimmedQuery,
       {
         ...opts,
+        limit: Math.max(limit * 10, 500),
         caseInsensitive: opts?.caseInsensitive ?? this.policy.caseInsensitive,
         ignoreSambaNoise: opts?.ignoreSambaNoise ?? this.policy.ignoreSambaNoise,
       },
       signal,
     )
+    return rawHits.filter((hit) => matchesMetadata(hit.path)).slice(0, limit)
   }
 
   async read(filePath: string, opts?: ReadSliceOptions): Promise<ReadResult> {
@@ -575,5 +658,13 @@ export class FsAccess implements VaultAccess {
 
     const stored = await this.store.readText(resolvedPath, signal)
     return queryBaseDocument(stored.content, this.index, { view, format })
+  }
+
+  gitHistory(
+    action: 'status' | 'log' | 'diff' | 'show',
+    opts?: GitHistoryOptions,
+    signal?: AbortSignal,
+  ): Promise<GitHistoryResult> {
+    return queryGitHistory(this.vaultRoot, action, opts, signal)
   }
 }

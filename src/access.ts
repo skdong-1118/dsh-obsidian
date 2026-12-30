@@ -7,6 +7,7 @@ import type { TaskUpdateSpec } from './obsidian/tasks.js'
 import type { TrashEntry } from './storage/fs-store.js'
 import type { TemplateRef } from './obsidian/templates.js'
 import type { WordCountStats } from './parser/markdown.js'
+import type { GitHistoryOptions, GitHistoryResult } from './obsidian/git-history.js'
 
 export const baseFormats = ['json', 'csv', 'tsv', 'md', 'paths'] as const
 export interface BaseQueryTarget {
@@ -106,11 +107,19 @@ export type TrashActionResult =
   | { action: 'list'; entries: TrashEntry[] }
   | { action: 'restore'; from: string; restoredTo: string }
 
+export interface SearchQueryOptions {
+  dir?: string
+  context?: number
+  limit?: number
+  tag?: string
+  frontmatter?: Record<string, JsonValue>
+}
+
 export interface VaultAccess {
   readonly vaultRoot: string
   dispose?(): void
   list(dir?: string, limit?: number, ext?: string): Promise<NoteRef[]>
-  search(query: string, opts?: { dir?: string; context?: number; limit?: number }, signal?: AbortSignal): Promise<SearchHit[]>
+  search(query: string, opts?: SearchQueryOptions, signal?: AbortSignal): Promise<SearchHit[]>
   read(path: string, opts?: ReadSliceOptions): Promise<ReadResult>
   frontmatter(path: string): Promise<FrontmatterData>
   backlinks(path: string, signal?: AbortSignal): Promise<Backlink[]>
@@ -136,4 +145,5 @@ export interface VaultAccess {
   queryTasks?(filter?: TaskQueryFilter & { daily?: boolean; date?: string }, signal?: AbortSignal): Promise<TaskItem[]>
   updateTask?(target: { path?: string; daily?: boolean; date?: string }, spec: TaskUpdateSpec, expectedEtag?: string): Promise<TaskUpdateResponse>
   templates?(action: 'list' | 'render' | 'create', opts?: TemplateActionOptions): Promise<TemplateActionResult>
+  gitHistory?(action: 'status' | 'log' | 'diff' | 'show', opts?: GitHistoryOptions, signal?: AbortSignal): Promise<GitHistoryResult>
 }

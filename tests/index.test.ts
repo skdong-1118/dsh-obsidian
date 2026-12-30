@@ -87,7 +87,7 @@ describe('vaultWorkspaceOnly', () => {
     vi.mocked(setupAccess).mockResolvedValueOnce({ vaultRoot: nextVault, access: new FsAccess(nextVault, []) })
     h.emit('loader/volatile-update', undefined)
     expect(h.global.size).toBe(0)
-    await vi.waitFor(() => expect(inside.tools.size).toBe(27))
+    await vi.waitFor(() => expect(inside.tools.size).toBe(28))
     expect(outside.tools.size).toBe(0)
 
     h.dispose()
@@ -155,5 +155,18 @@ describe('vaultWorkspaceOnly', () => {
 
     h.dispose()
     expect(disposeB).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows agents in allowedWorkspaces when vaultWorkspaceOnly is enabled', async () => {
+    const codeRepo = path.resolve('/tmp/code-project')
+    const otherRepo = path.resolve('/tmp/other-project')
+    const inCode = fakeAgent(path.join(codeRepo, 'src'))
+    const inOther = fakeAgent(otherRepo)
+    const h = host([inCode, inOther])
+    await apply(h.ctx, { ...config, vaultWorkspaceOnly: true, allowedWorkspaces: [codeRepo] })
+    expect(inCode.tools.size).toBe(15)
+    expect(inOther.tools.size).toBe(0)
+    h.dispose()
+    expect(inCode.tools.size).toBe(0)
   })
 })
